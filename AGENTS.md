@@ -2,6 +2,14 @@
 
 Read `CODEX.md` in full before working in this repository and follow its mandatory workflow and security rules.
 
+## Mandatory grilling for development
+
+Use the installed `grilling` skill before starting any development task in this repository. Read its `SKILL.md`, resolve factual questions from the repository, and use the skill to confirm the goal, behavioral decisions, and acceptance criteria with the maintainer before implementing. Also follow the separate Grill Me scope-confirmation requirement in `CODEX.md` when it applies.
+
+## Repository records
+
+Update [ledger.md](ledger.md) after substantive repository changes. Group additions, removals, and implementation updates by outcome. Update [architecture.MD](architecture.MD) when the actual execution paths or their status change. Record changes to the intended architecture and behavior in [ideal.md](ideal.md) after the maintainer confirms them.
+
 ## Mandatory UI skills
 
 For every UI design or implementation task in this repository, use all three installed Codex skills:
