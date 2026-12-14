@@ -28,16 +28,16 @@ class ControlPlaneAppTests(unittest.TestCase):
         self.assertEqual(200, response.status_code)
         self.assertEqual({"status": "ok"}, response.json())
 
-    def test_static_backend_requires_local_development_mode(self):
+    def test_local_hexstrike_requires_local_development_mode(self):
         from control_plane.settings import Settings
 
         with self.assertRaisesRegex(ValueError, "local development"):
             Settings(database_url="sqlite+pysqlite:///:memory:",
-                     grant_signing_key="k" * 32, local_static_enabled=True)
+                     grant_signing_key="k" * 32, local_hexstrike_enabled=True)
         with self.assertRaisesRegex(ValueError, "only one"):
             Settings(database_url="sqlite+pysqlite:///:memory:",
                      grant_signing_key="k" * 32, local_dev_auth=True,
-                     local_static_enabled=True, native_runner_ready=True)
+                     local_hexstrike_enabled=True, native_runner_ready=True)
 
 
 if __name__ == "__main__":

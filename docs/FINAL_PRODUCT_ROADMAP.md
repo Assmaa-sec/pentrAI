@@ -1,7 +1,8 @@
 # PentrAI final-product architecture and implementation roadmap
 
-This document is the working source of truth for turning the current repository
-from an internal pipeline scaffold into a deployable, defensive product.
+This document records the earlier implementation roadmap. See
+[ideal.md](../ideal.md) for the current product direction and
+[architecture.MD](../architecture.MD) for the current checkout.
 
 ## 1. Product definition
 
@@ -25,11 +26,11 @@ Customer browser/API
         -> reports and approved remediation patch
 ```
 
-The legacy HexStrike/PentrAI server remains an internal runner capability. The
+The HexStrike engine remains an internal runner capability. The
 agent should ultimately be able to use the complete HexStrike tool catalog, but
 only through a runner-side broker that enforces authorization, target scope,
 budgets, credentials, logging, and output limits. The product must not give a
-model an unrestricted shell, arbitrary URL, arbitrary file path, or raw legacy
+model an unrestricted shell, arbitrary URL, arbitrary file path, or raw engine
 HTTP API.
 
 ## 2. SCA and SAST
@@ -80,7 +81,7 @@ validation against the job-owned sandbox target.
 
 - `CODEX.md`: repository safety rules, product boundary, workflow, and release
   invariants. Read before implementation work.
-- `README.md`: legacy engine setup. Expand later with product setup and clearly
+- `README.md`: private engine setup. Expand later with product setup and clearly
   distinguish legacy runner operation from customer use.
 - `LICENSE`: MIT license.
 - `requirements.txt`: legacy Python dependencies. Replace with separated,

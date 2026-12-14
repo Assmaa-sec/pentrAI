@@ -6,7 +6,7 @@ import ast
 from dataclasses import dataclass
 from pathlib import Path
 
-from static_worker.intake import SourceInventory
+from pentrai_pipeline.source_intake import SourceInventory
 
 
 @dataclass(frozen=True)

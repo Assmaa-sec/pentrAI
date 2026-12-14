@@ -12,7 +12,7 @@ from zipfile import ZipFile
 import httpx
 
 from execution_manager.stage_source import fetch_and_stage_source, stage_source
-from static_worker.intake import IntakeRejected
+from pentrai_pipeline.source_intake import IntakeRejected
 
 
 class StageSourceTests(unittest.TestCase):

@@ -1,20 +1,16 @@
-"""Public web-target normalization and proof of control.
-
-Verification makes one bounded request to a pinned public IP. It never follows
-redirects or hands the customer URL to the control plane's HTTP client.
-"""
+"""Public web-target normalization and DNS proof of control."""
 
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import hashlib
-import http.client
 import ipaddress
 import re
 import secrets
-import socket
-import ssl
 from urllib.parse import urlsplit, urlunsplit
+
+import dns.exception
+import dns.resolver
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -94,46 +90,45 @@ def start_web_proof(
     return proof, token
 
 
-def fetch_public_challenge(origin: str, proof_id: str) -> bytes:
-    parsed = urlsplit(origin)
-    host = parsed.hostname
-    port = parsed.port or (443 if parsed.scheme == "https" else 80)
-    if not host or parsed.scheme not in {"http", "https"}:
+def dns_record_name(origin: str) -> str:
+    host = urlsplit(origin).hostname
+    if not host:
         raise WebTargetRejected("invalid proof origin")
     try:
-        addresses = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-    except OSError as exc:
-        raise WebTargetRejected("web target DNS lookup failed") from exc
-    if not addresses or any(not ipaddress.ip_address(item[4][0]).is_global for item in addresses):
-        raise WebTargetRejected("web target DNS must resolve only to public addresses")
-    address = addresses[0][4][0]
-    host_header = parsed.netloc
-    request = (f"GET /.well-known/pentrai-verification/{proof_id} HTTP/1.1\r\n"
-               f"Host: {host_header}\r\nConnection: close\r\nAccept: text/plain\r\n\r\n").encode("ascii")
+        ipaddress.ip_address(host)
+    except ValueError:
+        return f"_pentrai-verification.{host}"
+    raise WebTargetRejected("DNS proof requires a domain name rather than an IP address")
+
+
+def fetch_dns_challenge(origin: str, proof_id: str) -> bytes:
+    del proof_id
+    resolver = dns.resolver.Resolver(configure=True)
+    resolver.timeout = 2
+    resolver.lifetime = 5
     try:
-        with socket.create_connection((address, port), timeout=5) as raw:
-            raw.settimeout(5)
-            if parsed.scheme == "https":
-                connection = ssl.create_default_context().wrap_socket(raw, server_hostname=host)
-            else:
-                connection = raw
-            with connection:
-                connection.sendall(request)
-                response = http.client.HTTPResponse(connection)
-                response.begin()
-                if response.status != 200:
-                    raise WebTargetRejected("web target proof file was not found")
-                body = response.read(4097)
-    except (OSError, ssl.SSLError, http.client.HTTPException) as exc:
-        raise WebTargetRejected("web target proof request failed") from exc
+        answer = resolver.resolve(dns_record_name(origin), "TXT", search=False, raise_on_no_answer=True)
+        records = []
+        for record in answer:
+            strings = getattr(record, "strings", None)
+            if not isinstance(strings, (list, tuple)) or not strings:
+                raise WebTargetRejected("invalid DNS proof record")
+            records.append(b"".join(strings))
+    except WebTargetRejected:
+        raise
+    except (dns.exception.DNSException, OSError, ValueError) as exc:
+        raise WebTargetRejected("DNS proof record could not be read") from exc
+    if not records or len(records) > 8:
+        raise WebTargetRejected("DNS proof record count is invalid")
+    body = b"\n".join(records)
     if len(body) > 4096:
-        raise WebTargetRejected("web target proof response is too large")
+        raise WebTargetRejected("DNS proof response is too large")
     return body
 
 
 def verify_web_proof(
     session: Session, organization_id: str, project_id: str, actor_id: str,
-    proof_id: str, *, now: datetime | None = None, fetcher=fetch_public_challenge,
+    proof_id: str, *, now: datetime | None = None, fetcher=fetch_dns_challenge,
 ) -> WebTargetProof:
     proof = session.scalar(select(WebTargetProof).where(
         WebTargetProof.id == proof_id, WebTargetProof.organization_id == organization_id,

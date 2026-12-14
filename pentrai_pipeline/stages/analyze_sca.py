@@ -19,13 +19,12 @@ import os
 import tempfile
 from pathlib import Path
 
-from static_worker.intake import FileEntry, SourceInventory
-from static_worker.osv import OfflineOSVScanner
-from static_worker.sbom import build_sbom
-from static_worker.sca import normalize_osv_results
-
 from ..config import Settings
 from ..contracts import Confidence, Finding, FindingSource, IngestResult, Severity
+from ..dependencies.osv import OfflineOSVScanner
+from ..dependencies.sbom import build_sbom
+from ..dependencies.sca import normalize_osv_results
+from ..source_intake import FileEntry, SourceInventory
 
 
 def analyze_sca(ingest: IngestResult, settings: Settings) -> list[Finding]:

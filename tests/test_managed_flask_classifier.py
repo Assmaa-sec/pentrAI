@@ -5,7 +5,7 @@ import unittest
 import uuid
 from pathlib import Path
 
-from static_worker.intake import FileEntry, SourceInventory
+from pentrai_pipeline.source_intake import FileEntry, SourceInventory
 from managed_templates.classifier import classify_managed_flask
 
 

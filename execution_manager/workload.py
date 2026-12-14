@@ -112,15 +112,14 @@ def runner_objects(
 
     egress = [_egress(env.model_gateway_ip, env.model_gateway_port),
               _egress(env.collector_ip, env.collector_port)]
-    if env.dns_ip:
+    if scope.target_url and env.dns_ip:
         egress.extend((_egress(env.dns_ip, 53, "UDP"), _egress(env.dns_ip, 53)))
     egress.extend(_egress(ip, target_port) for ip in target_ips)
     labels = {"pentrai.io/lease-id": lease.id, "pentrai.io/scan-id": lease.scan_id}
     security = {"allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True,
                 "capabilities": {"drop": ["ALL"]}, "runAsNonRoot": True,
                 "runAsUser": 10001, "seccompProfile": {"type": "RuntimeDefault"}}
-    volumes = [{"name": "server-scratch", "emptyDir": {"sizeLimit": "1Gi"}},
-               {"name": "agent-scratch", "emptyDir": {"sizeLimit": "256Mi"}},
+    volumes = [{"name": "agent-scratch", "emptyDir": {"sizeLimit": "256Mi"}},
                {"name": "job-scope", "configMap": {"name": "job-scope"}},
                {"name": "identity", "secret": {"secretName": identity_secret,
                                                 "items": [{"key": "model-token", "path": "model-token"},
@@ -131,22 +130,17 @@ def runner_objects(
             "claimName": source_pvc, "readOnly": True}})
     source_mount = [{"name": "source", "mountPath": "/job/source",
                      "subPath": "source", "readOnly": True}] if source_pvc else []
-    server_scratch = [{"name": "server-scratch", "mountPath": "/job/tmp"},
-                      {"name": "server-scratch", "mountPath": "/tmp"}]
     agent_scratch = [{"name": "agent-scratch", "mountPath": "/job/tmp"},
                      {"name": "agent-scratch", "mountPath": "/tmp"},
                      {"name": "job-scope", "mountPath": "/job/scope", "readOnly": True},
                      {"name": "identity", "mountPath": "/job/identity", "readOnly": True}]
-    pod = {
-        "serviceAccountName": lease.service_account,
-        "automountServiceAccountToken": False,
-        "runtimeClassName": "runv",
-        "restartPolicy": "Never",
-        "hostNetwork": False, "hostPID": False, "hostIPC": False,
-        "securityContext": {"runAsNonRoot": True, "fsGroup": 10001,
-                            "seccompProfile": {"type": "RuntimeDefault"}},
-        "volumes": volumes,
-        "containers": [
+    containers = []
+    agent_command = ["python", "-m", "execution_manager.job_agent"]
+    if scope.source_present or scope.target_url:
+        volumes.append({"name": "server-scratch", "emptyDir": {"sizeLimit": "1Gi"}})
+        server_scratch = [{"name": "server-scratch", "mountPath": "/job/tmp"},
+                          {"name": "server-scratch", "mountPath": "/tmp"}]
+        containers.append(
             {"name": "hexstrike", "image": env.image, "imagePullPolicy": "IfNotPresent",
              "command": ["python", "/opt/pentrai/pentrai_server.py"],
              "workingDir": "/job/tmp",
@@ -157,21 +151,33 @@ def runner_objects(
              "volumeMounts": source_mount + server_scratch,
              "securityContext": security,
              "resources": {"requests": {"cpu": "250m", "memory": "512Mi"},
-                           "limits": {"cpu": "2", "memory": "2Gi"}}},
-            {"name": "agent", "image": env.image, "imagePullPolicy": "IfNotPresent",
-             "command": ["sh", "-c", "cp /opt/pentrai/pentrai_mcp.py /job/tmp/pentrai_mcp.py && exec python -m execution_manager.job_agent"],
-             "workingDir": "/job/tmp",
-             "env": [{"name": "PENTRAI_SCAN_ID", "value": lease.scan_id},
-                     {"name": "PENTRAI_LEASE_ID", "value": lease.id},
-                     {"name": "PENTRAI_MODEL_NAME", "value": env.model_name},
-                     {"name": "PENTRAI_MODEL_GATEWAY", "value": f"https://{env.model_gateway_ip}:{env.model_gateway_port}/v1"},
-                     {"name": "PENTRAI_COLLECTOR", "value": f"https://{env.collector_ip}:{env.collector_port}"},
-                     {"name": "TMPDIR", "value": "/job/tmp"}],
-             "volumeMounts": source_mount + agent_scratch,
-             "securityContext": security,
-             "resources": {"requests": {"cpu": "250m", "memory": "512Mi"},
-                           "limits": {"cpu": "2", "memory": "2Gi"}}},
-        ],
+                           "limits": {"cpu": "2", "memory": "2Gi"}}})
+        agent_command = ["sh", "-c", "cp /opt/pentrai/pentrai_mcp.py /job/tmp/pentrai_mcp.py "
+                         "&& exec python -m execution_manager.job_agent"]
+    containers.append(
+        {"name": "agent", "image": env.image, "imagePullPolicy": "IfNotPresent",
+         "command": agent_command,
+         "workingDir": "/job/tmp",
+         "env": [{"name": "PENTRAI_SCAN_ID", "value": lease.scan_id},
+                 {"name": "PENTRAI_LEASE_ID", "value": lease.id},
+                 {"name": "PENTRAI_MODEL_NAME", "value": env.model_name},
+                 {"name": "PENTRAI_MODEL_GATEWAY", "value": f"https://{env.model_gateway_ip}:{env.model_gateway_port}/v1"},
+                 {"name": "PENTRAI_COLLECTOR", "value": f"https://{env.collector_ip}:{env.collector_port}"},
+                 {"name": "TMPDIR", "value": "/job/tmp"}],
+         "volumeMounts": source_mount + agent_scratch,
+         "securityContext": security,
+         "resources": {"requests": {"cpu": "250m", "memory": "512Mi"},
+                       "limits": {"cpu": "2", "memory": "2Gi"}}})
+    pod = {
+        "serviceAccountName": lease.service_account,
+        "automountServiceAccountToken": False,
+        "runtimeClassName": "runv",
+        "restartPolicy": "Never",
+        "hostNetwork": False, "hostPID": False, "hostIPC": False,
+        "securityContext": {"runAsNonRoot": True, "fsGroup": 10001,
+                            "seccompProfile": {"type": "RuntimeDefault"}},
+        "volumes": volumes,
+        "containers": containers,
     }
     scope_data = {
         "scan_id": scope.scan_id, "organization_id": scope.organization_id,

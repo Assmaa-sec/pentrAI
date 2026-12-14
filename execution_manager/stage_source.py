@@ -11,7 +11,7 @@ from uuid import UUID
 
 import httpx
 
-from static_worker.intake import IntakeLimits, IntakeRejected, SourceInventory, extract_archive, inspect_archive
+from pentrai_pipeline.source_intake import IntakeLimits, IntakeRejected, SourceInventory, extract_archive, inspect_archive
 
 
 def stage_source(

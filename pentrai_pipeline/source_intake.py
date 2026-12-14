@@ -12,6 +12,9 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 
+MAX_SOURCE_PATH_CHARS = 2048
+
+
 class IntakeRejected(ValueError):
     pass
 
@@ -41,8 +44,14 @@ class SourceInventory:
     total_expanded_bytes: int
 
 
+def is_evaluator_answer_key(path: str) -> bool:
+    return ("/" + path.casefold()).endswith("/guinea_pig/solutions.md")
+
+
 def _safe_path(name: str, max_depth: int) -> str:
-    if not name or "\x00" in name or "\\" in name or name.startswith("/") or PureWindowsPath(name).drive:
+    if (not name or len(name.rstrip("/")) > MAX_SOURCE_PATH_CHARS
+            or any(ord(character) < 32 or ord(character) == 127 for character in name)
+            or "\\" in name or name.startswith("/") or PureWindowsPath(name).drive):
         raise IntakeRejected("archive member path is unsafe")
     parts = (name[:-1] if name.endswith("/") else name).split("/")
     reserved = {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)), *(f"lpt{i}" for i in range(1, 10))}
@@ -75,7 +84,9 @@ def inspect_archive(path: Path, limits: IntakeLimits) -> SourceInventory:
             if len(members) > limits.max_members:
                 raise IntakeRejected("archive member count limit exceeded")
             for info in members:
-                normalized = _safe_path(info.filename, limits.max_depth)
+                normalized = _safe_path(info.orig_filename, limits.max_depth)
+                if is_evaluator_answer_key(normalized):
+                    raise IntakeRejected("evaluator answer keys are excluded from assessments")
                 folded = normalized.casefold()
                 if folded in seen:
                     raise IntakeRejected("duplicate normalized archive member name")
@@ -134,7 +145,7 @@ def extract_archive(path: Path, workspace: Path, limits: IntakeLimits) -> Path:
             for info in archive.infolist():
                 if info.is_dir():
                     continue
-                normalized = _safe_path(info.filename, limits.max_depth)
+                normalized = _safe_path(info.orig_filename, limits.max_depth)
                 entry = expected[normalized]
                 target = destination.joinpath(*PurePosixPath(normalized).parts)
                 target.parent.mkdir(parents=True, exist_ok=True)

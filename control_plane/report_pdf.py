@@ -1,4 +1,4 @@
-"""Lay out a printable assessment from stored report text and recorded detections."""
+"""Lay out a printable assessment from stored report text and recorded findings."""
 
 from __future__ import annotations
 
@@ -60,6 +60,7 @@ _STATIC_TITLE = "PentrAI source assessment"
 _FIELDS = {
     "Scope", "Posture", "Source", "Manifest", "Scanner version", "Outcome", "Severity",
     "CWE", "Location", "Description", "Notes", "Evidence", "Observed result", "HexStrike tool calls",
+    "Source review tool calls", "Coverage",
 }
 _DIGEST_FIELDS = {"Evidence SHA-256", "Scanner output SHA-256"}
 
@@ -192,7 +193,7 @@ def _cover(is_static: bool, assessment_id: str, report_date: date | None, total:
         _text(page, _MARGIN, 591, report_date.isoformat(), _Type(_REGULAR, 12, 16, _WHITE))
     if total is not None:
         x = _MARGIN + 200 if report_date is not None else _MARGIN
-        _text(page, x, 568, "DETECTED FINDINGS", label)
+        _text(page, x, 568, "RECORDED FINDINGS", label)
         _text(page, x, 585, str(total), _Type(_BOLD, 21, 26, _WHITE))
     _box(page, _MARGIN, 730, _CONTENT_WIDTH, 1.5, _BRIGHT_TEAL)
     return page
@@ -263,7 +264,7 @@ class _Layout:
         self.reserve(96)
         _box(self.page, _MARGIN, self.y, _CONTENT_WIDTH, 76, _SURFACE, radius=9)
         _text(self.page, _MARGIN + 16, self.y + 8, str(total), _Type(_BOLD, 28, 34, _NAVY))
-        _text(self.page, _MARGIN + 16, self.y + 50, "DETECTED FINDINGS", _LABEL)
+        _text(self.page, _MARGIN + 16, self.y + 50, "RECORDED FINDINGS", _LABEL)
         if severities:
             start = _MARGIN + 160
             step = min(126, (_CONTENT_WIDTH - 172) / len(severities))
@@ -294,7 +295,7 @@ class _Layout:
                 _text(self.page, _MARGIN + indent, y + index * _PREVIEW_TITLE.leading, line, _PREVIEW_TITLE)
             self.y += height + 6
         if len(detections) > len(preview):
-            self.lines([_encode(f"Showing {len(preview)} of {len(detections)} detections")], _FOOTER)
+            self.lines([_encode(f"Showing {len(preview)} of {len(detections)} findings")], _FOOTER)
 
     def evidence(self, label: str, values: list[str]) -> None:
         lines = [line for value in values for line in _wrap(value, _CONTENT_WIDTH - 32, _CODE)]
@@ -426,9 +427,14 @@ def render_pdf(
     if lines and lines[0].startswith("# "):
         title = lines.pop(0)[2:].strip()
     is_static = title == _STATIC_TITLE
-    is_runner = title == "PentrAI assessment" and any(line.startswith("HexStrike tool calls: ") for line in lines)
+    is_source_review = title == "PentrAI assessment" and any(
+        line.startswith("Source review tool calls: ") for line in lines[:4]
+    )
+    is_runner = is_source_review or (title == "PentrAI assessment" and any(
+        line.startswith("HexStrike tool calls: ") for line in lines[:4]
+    ))
     total = len(detections) if detections is not None else None
-    layout = _Layout(_cover(is_static, assessment_id, report_date, total))
+    layout = _Layout(_cover(is_static or is_source_review, assessment_id, report_date, total))
     heading = "Assessment overview" if not title or is_static or is_runner else _display(title, is_static)
     layout.heading(heading, _PAGE_TITLE, after=16)
     if detections is not None:

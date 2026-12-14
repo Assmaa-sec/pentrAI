@@ -10,6 +10,7 @@ export type Scan = {
   dynamic_authorized: boolean
   scope_note: string
   target_url: string | null
+  retry_supported: boolean
   created_at?: string
   progress?: AssessmentProgress
 }

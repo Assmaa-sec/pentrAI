@@ -110,12 +110,12 @@ class UploadGrantTests(unittest.TestCase):
         )
         scan = create_scan(
             self.session, self.org_id, self.project_id, self.user_id, artifact.id,
-            scope_note="company-owned fixture", profile="standard", authorized=True,
+            scope_note="company-owned fixture", profile="standard",
             idempotency_key="scan-1",
         )
         repeat = create_scan(
             self.session, self.org_id, self.project_id, self.user_id, artifact.id,
-            scope_note="company-owned fixture", profile="standard", authorized=True,
+            scope_note="company-owned fixture", profile="standard",
             idempotency_key="scan-1",
         )
         self.assertEqual(scan.id, repeat.id)
@@ -128,7 +128,7 @@ class UploadGrantTests(unittest.TestCase):
         with patch.dict(os.environ, {"PENTRAI_MODEL_OPTIONS_JSON": json.dumps([option])}):
             selected = create_scan(
                 self.session, self.org_id, self.project_id, self.user_id, artifact.id,
-                scope_note="company-owned fixture", profile="standard", authorized=False,
+                scope_note="company-owned fixture", profile="standard",
                 idempotency_key="scan-deep-model", model_id="deep-model",
             )
         self.assertEqual("deep-model", selected.model_id)
@@ -136,7 +136,7 @@ class UploadGrantTests(unittest.TestCase):
         with self.assertRaises(CreateScanRejected):
             create_scan(
                 self.session, self.foreign_id, self.project_id, self.user_id, artifact.id,
-                scope_note="other", profile="standard", authorized=True,
+                scope_note="other", profile="standard",
                 idempotency_key="scan-foreign",
             )
 

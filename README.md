@@ -1,13 +1,23 @@
 # PentrAI
 
-PentrAI is an automated penetration-testing tool. A company can point it at its
-own infrastructure to run security assessments and surface the exposures worth
-fixing, instead of commissioning a manual engagement for every check.
+PentrAI is an application security assessment product for small and medium-sized
+companies that lack a dedicated security team. The first release focuses on
+assessing authorized software and producing evidence-backed reports. Help
+fixing vulnerabilities is a later phase.
 
-An LLM agent drives a catalog of security tools through a single server over the
-Model Context Protocol (MCP): a Flask backend (`pentrai_server.py`) wraps each
-tool as an HTTP route, and an MCP client (`pentrai_mcp.py`) presents those tools
-to the agent.
+PentrAI is the agentic assessment harness around the HexStrike engine. Starting
+an authorized assessment launches the full HexStrike MCP catalog in an isolated
+job sandbox. The agent chooses its investigation and calls `publish_report` with
+its own Markdown and evidence-linked findings; PentrAI validates and persists
+that report and serves Markdown, PDF, and DOCX downloads. Website-only and
+combined source-and-website jobs use the same harness after DNS TXT proof and
+public target admission.
+
+The renamed upstream server and MCP bridge are `pentrai_server.py` and
+`pentrai_mcp.py` in this repository. See the [current architecture](architecture.MD)
+for product paths, [target behavior](ideal.md) for the roadmap, and the
+[local testing guide](docs/LOCAL_PRODUCT_TESTING.md) for the mock-provider
+workflow.
 
 ## Running it
 

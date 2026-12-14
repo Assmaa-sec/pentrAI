@@ -12,7 +12,6 @@ class Settings(BaseModel):
     grant_signing_key: SecretStr
     dynamic_scans_enabled: bool = False
     native_runner_ready: bool = False
-    local_static_enabled: bool = False
     local_hexstrike_enabled: bool = False
     oidc_issuer: str = ""
     oidc_audience: str = ""
@@ -29,14 +28,10 @@ class Settings(BaseModel):
         return value
 
     @model_validator(mode="after")
-    def local_static_is_development_only(self) -> "Settings":
-        if self.local_static_enabled and not self.local_dev_auth:
-            raise ValueError("local static execution requires local development authentication")
-        if self.local_static_enabled and self.native_runner_ready:
-            raise ValueError("only one scan execution backend may be enabled")
+    def validate_execution_backend(self) -> "Settings":
         if self.local_hexstrike_enabled and not self.local_dev_auth:
             raise ValueError("local HexStrike execution requires local development authentication")
-        if self.local_hexstrike_enabled and (self.local_static_enabled or self.native_runner_ready):
+        if self.local_hexstrike_enabled and self.native_runner_ready:
             raise ValueError("only one scan execution backend may be enabled")
         return self
 
@@ -45,9 +40,8 @@ class Settings(BaseModel):
         return cls(
             database_url=os.environ["PENTRAI_DATABASE_URL"],
             grant_signing_key=os.environ["PENTRAI_GRANT_SIGNING_KEY"],
-            dynamic_scans_enabled=False,
+            dynamic_scans_enabled=os.getenv("PENTRAI_DYNAMIC_SCANS_ENABLED", "").lower() == "true",
             native_runner_ready=os.getenv("PENTRAI_NATIVE_RUNNER_READY", "").lower() == "true",
-            local_static_enabled=os.getenv("PENTRAI_LOCAL_STATIC_ENABLED", "").lower() == "true",
             local_hexstrike_enabled=os.getenv("PENTRAI_LOCAL_HEXSTRIKE_ENABLED", "").lower() == "true",
             oidc_issuer=os.getenv("PENTRAI_OIDC_ISSUER", ""),
             oidc_audience=os.getenv("PENTRAI_OIDC_AUDIENCE", ""),

@@ -8,10 +8,10 @@
 !execution_manager/**
 !pentrai_pipeline/
 !pentrai_pipeline/**
-!static_worker/
-!static_worker/**
 !runner/
 !runner/Dockerfile
+!runner/Dockerfile.source-review
+!runner/local_assessment.py
 !runner/smoke.py
 !runner/assessment_smoke.py
 **/__pycache__/

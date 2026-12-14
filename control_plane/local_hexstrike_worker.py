@@ -1,4 +1,4 @@
-"""Development-only source worker using one networkless Docker container per scan."""
+"""Development-only HexStrike worker using one Docker container per scan."""
 
 from __future__ import annotations
 
@@ -15,6 +15,8 @@ import threading
 import tempfile
 import time
 import uuid
+from pathlib import Path
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -23,6 +25,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from execution_manager.admission import prepare_runner_job
+from execution_manager.dispatch import resolve_target_ips
 from execution_manager.leases import reap_expired_leases
 from pentrai_pipeline.agents.llm import LLMClient
 from pentrai_pipeline.config import LLMSettings
@@ -31,11 +34,14 @@ from .events import append_visible_event
 from .assessment_health import AssessmentFailure, FAILURES, STAGES
 from .local_store import LocalObjectStore
 from .local_hexstrike_readiness import publish_local_heartbeat
-from .models import AuditEvent, LocalHexStrikeWorker, RunnerLease, Scan, ScanState, SourceArtifact
+from .models import AuditEvent, LocalHexStrikeWorker, RunnerLease, Scan, ScanState, SourceArtifact, WebTargetProof
+from .partial_reports import create_partial_report
+from .web_targets import _aware, normalize_target_url
 from .runner_results import accept_runner_result
 from .settings import Settings
 from .credits import CreditRejected, record_model_usage, require_model_budget, release_scan_credits
 from .model_catalog import model_options
+from .source_review_modes import DEEPSEEK_REVIEW_EFFORT
 
 
 class LocalDockerClient:
@@ -53,6 +59,23 @@ class LocalDockerClient:
 
 def reap_local_leases(engine, docker: str) -> int:
     with Session(engine) as session:
+        now = datetime.now(timezone.utc)
+        rows = session.execute(select(Scan, RunnerLease).join(
+            RunnerLease, RunnerLease.scan_id == Scan.id,
+        ).where(
+            Scan.execution_backend == "hexstrike_local",
+            Scan.state.in_((ScanState.QUEUED, ScanState.CANCELLED)),
+            RunnerLease.cleaned_at.is_(None),
+        )).all()
+        for scan, lease in rows:
+            expiry = (lease.expires_at.replace(tzinfo=timezone.utc)
+                      if lease.expires_at.tzinfo is None else lease.expires_at)
+            if scan.state is ScanState.QUEUED and expiry > now:
+                continue
+            create_partial_report(
+                session, scan, "deadline" if scan.state is ScanState.QUEUED else "cancelled",
+                now=now,
+            )
         count = reap_expired_leases(session, LocalDockerClient(docker), lambda _lease: None,
                                     execution_backend="hexstrike_local")
         session.commit()
@@ -77,20 +100,41 @@ def _write_all(stream, data: bytes) -> None:
     stream.flush()
 
 
+SOURCE_REVIEW_IMAGE = "pentrai/hexstrike-runner:local"
+
+
 def _docker_assessment(prepared, archive: bytes, model, *, image: str, docker: str,
-                       is_cancelled=None, on_stage=None) -> dict:
+                       is_cancelled=None, on_stage=None, code_root: str | None = None) -> dict:
     """Keep the provider client on the host and send only model turns over stdio."""
-    if not image.startswith("pentrai/hexstrike-runner:") or not prepared.scope.source_present:
-        raise ValueError("local runner requires a pinned local HexStrike image and source")
+    if image != SOURCE_REVIEW_IMAGE or not (prepared.scope.source_present or prepared.scope.target_url):
+        raise ValueError("local runner requires the HexStrike image and an authorized source or website scope")
     if prepared.scope.expires_at <= datetime.now(timezone.utc):
         raise AssessmentFailure("deadline")
+    mounts: list[str] = []
+    if code_root:
+        try:
+            root = Path(code_root).resolve(strict=True)
+            for name in ("control_plane", "execution_manager", "pentrai_pipeline"):
+                source = (root / name).resolve(strict=True)
+                if source.parent != root or not source.is_dir():
+                    raise ValueError("local code root must contain the runner packages")
+                mounts.extend(["--mount", f"type=bind,source={source},target=/opt/pentrai/{name},readonly"])
+        except (OSError, ValueError) as exc:
+            raise ValueError("local code root must contain the runner packages") from exc
     command = [docker, "run", "--rm", "-i", "--pull", "never", "--name", prepared.lease.namespace,
-               "--network", "none", "--read-only", "--cap-drop", "ALL",
-               "--security-opt", "no-new-privileges", "--pids-limit", "128",
-               "--memory", "1g", "--cpus", "1", "--tmpfs",
-               "/job/tmp:rw,nosuid,nodev,size=256m,uid=10001,gid=10001",
-               "--tmpfs", "/tmp:rw,nosuid,nodev,size=128m",
-               image, "python", "/opt/pentrai/local_assessment.py"]
+               # Local development sandboxes intentionally keep outbound networking
+               # for the full HexStrike tool catalog. Cluster source jobs use the
+               # scoped NetworkPolicy instead.
+               "--network", "bridge", "--read-only", "--cap-drop", "ALL",
+               "--security-opt", "no-new-privileges", "--pids-limit", "256",
+               "--memory", "4g", "--cpus", "2", "--tmpfs",
+               "/job/tmp:rw,exec,nosuid,nodev,size=1g,uid=10001,gid=10001",
+               "--tmpfs", "/tmp:rw,exec,nosuid,nodev,size=512m,uid=10001,gid=10001"]
+    if prepared.scope.target_url:
+        target_ips, _ = resolve_target_ips(prepared.scope.target_url)
+        command.extend(["--add-host", f"{urlsplit(prepared.scope.target_url).hostname}:{target_ips[0]}"])
+    command.extend(mounts)
+    command.extend([image, "python", "/opt/pentrai/local_assessment.py"])
     process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                stderr=subprocess.DEVNULL, bufsize=0)
     remaining = max(0.001, (prepared.scope.expires_at - datetime.now(timezone.utc)).total_seconds())
@@ -212,18 +256,30 @@ def _docker_assessment(prepared, archive: bytes, model, *, image: str, docker: s
 
 
 def run_once(engine, organization_id: str, scan_id: str, settings: Settings,
-             store: LocalObjectStore, model, *, image: str = "pentrai/hexstrike-runner:local",
+             store: LocalObjectStore, model, *, image: str = SOURCE_REVIEW_IMAGE,
              docker: str = "docker", heartbeat=None) -> str:
     if not settings.local_hexstrike_enabled or not settings.local_dev_auth:
         raise ValueError("local HexStrike worker is disabled")
     key = settings.grant_signing_key.get_secret_value().encode()
     try:
         with Session(engine, expire_on_commit=False) as session:
-            prepared = prepare_runner_job(session, organization_id, scan_id, key)
-            if prepared.artifact_id is None or prepared.scope.target_url:
-                raise ValueError("local HexStrike worker accepts source-only scans")
-            artifact = session.get(SourceArtifact, prepared.artifact_id)
-            object_key = artifact.object_key
+            prepared = prepare_runner_job(
+                session, organization_id, scan_id, key,
+                dynamic_scans_enabled=settings.dynamic_scans_enabled,
+            )
+            if prepared.artifact_id is None and not prepared.scope.target_url:
+                raise ValueError("local HexStrike worker requires source or website scope")
+            artifact = session.get(SourceArtifact, prepared.artifact_id) if prepared.artifact_id else None
+            object_key = artifact.object_key if artifact else None
+            if prepared.scope.target_url:
+                scan = session.get(Scan, scan_id)
+                proof = session.get(WebTargetProof, scan.web_target_proof_id)
+                _, origin = normalize_target_url(prepared.scope.target_url)
+                now = datetime.now(timezone.utc)
+                if (proof is None or proof.organization_id != organization_id
+                        or proof.project_id != scan.project_id or proof.origin != origin
+                        or proof.verified_until is None or now >= _aware(proof.verified_until)):
+                    raise ValueError("current DNS proof is required for website admission")
             session.commit()
     except SQLAlchemyError as exc:
         raise AssessmentFailure("database") from exc
@@ -250,25 +306,43 @@ def run_once(engine, organization_id: str, scan_id: str, settings: Settings,
 
     try:
         progress("source")
-        if not 0 < prepared.artifact_bytes <= 50 * 1024 * 1024:
-            raise AssessmentFailure("source")
-        chunks = []
-        total = 0
-        for chunk in store.read_chunks(object_key):
-            total += len(chunk)
-            if total > prepared.artifact_bytes:
+        archive = b""
+        if prepared.artifact_id is not None:
+            if not 0 < prepared.artifact_bytes <= 50 * 1024 * 1024:
                 raise AssessmentFailure("source")
-            chunks.append(chunk)
-        archive = b"".join(chunks)
-        if (len(archive) != prepared.artifact_bytes
-                or hashlib.sha256(archive).hexdigest() != prepared.scope.source_digest):
-            raise ValueError("local source artifact changed")
+            chunks = []
+            total = 0
+            for chunk in store.read_chunks(object_key):
+                total += len(chunk)
+                if total > prepared.artifact_bytes:
+                    raise AssessmentFailure("source")
+                chunks.append(chunk)
+            archive = b"".join(chunks)
+            if (len(archive) != prepared.artifact_bytes
+                    or hashlib.sha256(archive).hexdigest() != prepared.scope.source_digest):
+                raise ValueError("local source artifact changed")
         class MeteredModel:
             def chat_tools(self, messages, *, tools):
                 with Session(engine) as session:
                     require_model_budget(session, scan_id)
+                remaining = (prepared.scope.expires_at - datetime.now(timezone.utc)).total_seconds()
+                if remaining <= 0:
+                    raise AssessmentFailure("deadline")
+                duration = prepared.claims.expires_at - prepared.claims.issued_at
+                budget_instruction = (
+                    f"Time budget: {duration} seconds total, {int(remaining)} seconds remaining "
+                    "at the start of this request. Use that time to prioritize the requested scope. "
+                    "Leave at least 60 seconds for report publication. If 60 seconds or less remain, "
+                    "make no new investigation tool calls and call publish_report immediately with the "
+                    "agent-written Markdown and findings supported by evidence already gathered."
+                )
+                if messages and messages[0].get("role") in {"developer", "system"}:
+                    # OpenAI-compatible providers, including DeepSeek, accept a leading system role.
+                    instruction, *messages = messages
+                    budget_instruction = instruction["content"] + "\n\n" + budget_instruction
+                model_messages = [{"role": "system", "content": budget_instruction}, *messages]
                 try:
-                    turn = model.chat_tools(messages, tools=tools)
+                    turn = model.chat_tools(model_messages, tools=tools)
                 except httpx.HTTPStatusError as exc:
                     status = exc.response.status_code
                     raise AssessmentFailure("provider_auth" if status in {401, 403} else
@@ -317,11 +391,15 @@ def run_once(engine, organization_id: str, scan_id: str, settings: Settings,
 
         failure_code = "runner"
         result = _docker_assessment(prepared, archive, MeteredModel(), image=image,
-                                    docker=docker, is_cancelled=is_cancelled, on_stage=progress)
+                                    docker=docker, is_cancelled=is_cancelled, on_stage=progress,
+                                    code_root=os.getenv("PENTRAI_LOCAL_CODE_ROOT"))
         failure_code = "result"
         progress("result")
         with Session(engine) as session:
-            report = accept_runner_result(session, result, prepared.grant_token, key)
+            report = accept_runner_result(
+                session, result, prepared.grant_token, key,
+                release_dynamic_enabled=settings.dynamic_scans_enabled,
+            )
             session.commit()
             report_id = report.id
         failed = False
@@ -339,9 +417,15 @@ def run_once(engine, organization_id: str, scan_id: str, settings: Settings,
             with Session(engine) as session:
                 scan = session.get(Scan, scan_id)
                 if scan and scan.state is ScanState.QUEUED:
-                    scan.state = ScanState.CLEANUP
-                    append_visible_event(session, scan.id, organization_id, "warning",
-                                         FAILURES[failure_code] + " Cleanup is in progress.")
+                    if failure_code == "deadline":
+                        create_partial_report(session, scan, "deadline")
+                        scan.state = ScanState.CLEANUP
+                        append_visible_event(session, scan.id, organization_id, "warning",
+                                             "Assessment time limit reached. A partial report is available.")
+                    else:
+                        scan.state = ScanState.CLEANUP
+                        append_visible_event(session, scan.id, organization_id, "warning",
+                                             FAILURES[failure_code] + " Cleanup is in progress.")
                     session.add(AuditEvent(
                         organization_id=organization_id, scan_id=scan_id,
                         actor_id="local-hexstrike-worker", action="scan.execution_failed",
@@ -402,7 +486,7 @@ def check_local_dependencies(docker: str, image: str, *, fixture_model: bool = F
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Run local source scans through native HexStrike in Docker")
+    parser = argparse.ArgumentParser(description="Run bounded source reviews through MCP in Docker")
     parser.add_argument("--serve", action="store_true")
     parser.add_argument("--check", action="store_true", help="check configuration and dependencies without starting an assessment")
     parser.add_argument("--organization-id")
@@ -417,7 +501,7 @@ def main() -> None:
     fixture_model = os.getenv("PENTRAI_LOCAL_FIXTURE_MODEL", "").lower() == "true"
     store = LocalObjectStore(settings.local_artifact_root)
     docker = os.getenv("PENTRAI_DOCKER_BIN", "docker")
-    image = "pentrai/hexstrike-runner:local"
+    image = SOURCE_REVIEW_IMAGE
     worker_id = str(uuid.uuid4())
 
     if args.check:
@@ -451,6 +535,7 @@ def main() -> None:
                 if selected is None or selected.organization_id != org:
                     raise ValueError("scan is unavailable")
                 model_id = selected.model_id
+                profile = selected.profile
                 prompt_rate = selected.prompt_credit_rate
                 completion_rate = selected.completion_credit_rate
             try:
@@ -464,7 +549,10 @@ def main() -> None:
             if not key.strip():
                 raise AssessmentFailure("credential")
             model = LLMClient(LLMSettings(base_url=option.base_url, model=option.provider_model,
-                                          api_key=key))
+                                          api_key=key, deepseek_reasoning_effort=(
+                                              DEEPSEEK_REVIEW_EFFORT[profile]
+                                              if option.reasoning_adapter == "deepseek" else None
+                                          )))
         check_local_dependencies(docker, image, fixture_model=fixture_model)
         run_once(engine, org, scan, settings, store, model, docker=docker, heartbeat=heartbeat)
         print(f"scan {scan}: completed", flush=True)
@@ -507,7 +595,6 @@ def main() -> None:
             candidate = session.scalar(select(Scan).where(
                 Scan.execution_backend == "hexstrike_local",
                 Scan.state == ScanState.AUTHORIZED,
-                Scan.target_url.is_(None),
             ).order_by(Scan.created_at).limit(1))
             target = (candidate.organization_id, candidate.id) if candidate else None
         if target:

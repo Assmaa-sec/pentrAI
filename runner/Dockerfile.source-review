@@ -1,0 +1,20 @@
+FROM python:3.12-slim@sha256:aa943ce411423c7582288f18707ff66eddcbaeb510502d747a72aeb34f30d159
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    HOME=/job/tmp \
+    TMPDIR=/job/tmp
+
+RUN groupadd -g 10001 pentrai && useradd -u 10001 -g 10001 -d /job/tmp pentrai && \
+    mkdir -p /job/tmp && chown pentrai:pentrai /job/tmp
+
+WORKDIR /opt/pentrai
+COPY pyproject.toml ./
+COPY control_plane ./control_plane
+COPY execution_manager ./execution_manager
+COPY pentrai_pipeline ./pentrai_pipeline
+RUN python -m pip install '.[runner]'
+COPY runner/local_assessment.py ./local_assessment.py
+
+USER 10001:10001

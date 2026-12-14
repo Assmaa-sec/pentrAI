@@ -8,16 +8,18 @@ import hashlib
 from datetime import datetime, timezone
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
-from fastapi.responses import Response, StreamingResponse
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import create_engine, select, func
+from sqlalchemy import create_engine, select, func, update
 from sqlalchemy.orm import Session
 
 from .auth import CurrentActor, OIDCVerifier, current_actor, mint_local_token
 from .artifacts import UploadRejected, _require_uploader, create_upload_grant, finalize_upload
 from .db import get_session
 from .local_store import LocalObjectStore
-from .models import AuditEvent, IdempotencyRecord, Membership, Organization, OrganizationCreditAccount, OutboxEvent, Project, ProjectCreateRecord, Scan, ScanCreditReservation, ScanEvent, ScanFinding, ScanGrant, ScanReport, ScanState, UploadGrantRecord, User, WebTargetProof, utcnow
+from .models import ACTIVE_EXECUTION_BACKENDS, AuditEvent, IdempotencyRecord, IssueObservation, Membership, Organization, OrganizationCreditAccount, OutboxEvent, Project, ProjectCreateRecord, ProjectIssue, Scan, ScanCreditReservation, ScanEvent, ScanFinding, ScanGrant, ScanReport, ScanState, UploadGrantRecord, User, WebTargetProof, utcnow
 from .scan_creation import CreateScanRejected, create_scan
 from .report_exports import render_docx, render_pdf
 from .runner_results import RunnerResultRejected, accept_runner_result
@@ -30,9 +32,14 @@ from .organization_authorization import (OrganizationAuthorizationRejected,
                                          active_authorization, approve_authorization,
                                          revoke_authorization)
 from .credits import CreditRejected, release_scan_credits, reserve_scan_credits
-from .model_catalog import model_options
+from .model_catalog import priced_model_options
+from .platform_admin import router as platform_router, support as support_router
+from .source_review_modes import DEEPSEEK_REVIEW_EFFORT, LOCAL_REVIEW_MINUTES
 from .source_broker import SourceBrokerRejected, authorize_source_download
-from .web_targets import WebTargetRejected, start_web_proof, verify_web_proof, _aware
+from .web_targets import WebTargetRejected, dns_record_name, start_web_proof, verify_web_proof, _aware
+from . import issues as issue_service
+from . import comparison as comparison_service
+from .sarif import build_sarif as build_sarif_log
 
 
 class CreateScanRequest(BaseModel):
@@ -42,7 +49,6 @@ class CreateScanRequest(BaseModel):
     scope_note: str = Field(min_length=1, max_length=2000)
     profile: str
     model_id: str = "managed"
-    authorized: bool = False
 
 
 class StartWebProofRequest(BaseModel):
@@ -70,6 +76,25 @@ class MemberRoleRequest(BaseModel):
     role: str
 
 
+class IssuePatchRequest(BaseModel):
+    expected_version: int
+    title: str | None = None
+    severity: str | None = None
+    triage_state: str | None = None
+    assignee_membership_id: str | None = None
+    due_at: datetime | None = None
+    reason: str | None = None
+
+
+class IssueCommentRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=2000)
+
+
+class BaselineRequest(BaseModel):
+    scan_id: str
+    expected_version: int
+
+
 class OrganizationAuthorizationRequest(BaseModel):
     scope_statement: str = Field(min_length=20, max_length=2000)
     source_allowed: bool
@@ -80,6 +105,16 @@ class OrganizationAuthorizationRequest(BaseModel):
 
 def create_app(settings: Settings) -> FastAPI:
     app = FastAPI(title="PentrAI Control Plane", version="0.1.0", docs_url=None, redoc_url=None)
+    app.include_router(platform_router)
+    app.include_router(support_router)
+
+    @app.exception_handler(RequestValidationError)
+    async def redact_platform_validation(request: Request, exc: RequestValidationError):
+        if request.url.path.startswith("/v1/platform/"):
+            return JSONResponse({"detail": "Check the submitted fields and try again."}, status_code=422,
+                                headers={"Cache-Control": "no-store"})
+        return await request_validation_exception_handler(request, exc)
+
     app.state.settings = settings
     app.state.engine = create_engine(settings.database_url, pool_pre_ping=True)
     app.state.oidc_verifier = (
@@ -100,14 +135,14 @@ def create_app(settings: Settings) -> FastAPI:
         return {"status": "ok"}
 
     @app.get("/v1/capabilities")
-    def capabilities(session: Session = Depends(get_session)) -> dict[str, bool | str]:
+    def capabilities(session: Session = Depends(get_session)) -> dict[str, bool]:
         native_source = settings.native_runner_ready and runner_available(session)
+        local_source = settings.local_hexstrike_enabled and local_worker_available(session)
         native_url = (settings.dynamic_scans_enabled and settings.native_runner_ready
                       and runner_available(session, url=True))
-        return {"source_scans_available": native_source or settings.local_static_enabled or
-                (settings.local_hexstrike_enabled and local_worker_available(session)),
-                "web_scans_available": native_url,
-                "source_mode": "hexstrike" if native_source or settings.local_hexstrike_enabled else "local_static"}
+        local_url = settings.dynamic_scans_enabled and local_source
+        return {"source_scans_available": native_source or local_source,
+                "web_scans_available": native_url or local_url}
 
     @app.post("/internal/runner-results")
     async def runner_results(request: Request, session: Session = Depends(get_session)) -> dict[str, str]:
@@ -187,6 +222,12 @@ def create_app(settings: Settings) -> FastAPI:
             raise HTTPException(status_code=403, detail="owner role required")
         return membership
 
+    def writer_for(session: Session, organization_id: str, actor: CurrentActor) -> Membership:
+        membership = membership_for(session, organization_id, actor)
+        if membership.role not in {"owner", "security_engineer"}:
+            raise HTTPException(status_code=403, detail="owner or security engineer role required")
+        return membership
+
     @app.get("/v1/organizations/{organization_id}/assessment-authorization")
     def get_assessment_authorization(
         organization_id: str, actor: CurrentActor = Depends(current_actor),
@@ -212,9 +253,15 @@ def create_app(settings: Settings) -> FastAPI:
 
     @app.get("/v1/organizations/{organization_id}/models")
     def list_model_options(organization_id: str, actor: CurrentActor = Depends(current_actor),
-                           session: Session = Depends(get_session)) -> list[dict[str, str | int]]:
+                           session: Session = Depends(get_session)) -> list[dict[str, object]]:
         membership_for(session, organization_id, actor)
-        return [option.public() for option in model_options().values()]
+        return [
+            {**option.public(), **({
+                "review_minutes": LOCAL_REVIEW_MINUTES,
+                "review_effort": (DEEPSEEK_REVIEW_EFFORT if option.reasoning_adapter == "deepseek" else None),
+            } if settings.local_hexstrike_enabled else {})}
+            for option in priced_model_options(session)[0].values()
+        ]
 
     @app.put("/v1/organizations/{organization_id}/assessment-authorization")
     def put_assessment_authorization(
@@ -317,6 +364,10 @@ def create_app(settings: Settings) -> FastAPI:
         session.add(AuditEvent(organization_id=organization_id, actor_id=actor.user_id,
                                action="member.remove", payload={"member_id": member_id,
                                "user_id": member.user_id, "role": member.role}))
+        session.execute(update(ProjectIssue).where(
+            ProjectIssue.organization_id == organization_id,
+            ProjectIssue.assignee_membership_id == member.id,
+        ).values(assignee_membership_id=None))
         session.delete(member)
         session.commit()
         return Response(status_code=204)
@@ -447,6 +498,143 @@ def create_app(settings: Settings) -> FastAPI:
         return [{"id": item.id, "state": item.state.value, "profile": item.profile,
                  "created_at": item.created_at.isoformat()} for item in scans]
 
+    @app.get("/v1/organizations/{organization_id}/projects/{project_id}/issues")
+    def list_project_issues(
+        organization_id: str, project_id: str,
+        state: str | None = None, severity: str | None = None,
+        owner: str | None = None, due: str | None = None, query: str | None = None,
+        cursor: str | None = None, limit: int = 25,
+        actor: CurrentActor = Depends(current_actor),
+        session: Session = Depends(get_session),
+    ) -> dict[str, object]:
+        membership_for(session, organization_id, actor)
+        try:
+            return issue_service.list_issues(
+                session, organization_id, project_id, state=state, severity=severity,
+                owner=owner, due=due, query=query, cursor=cursor, limit=limit,
+            )
+        except issue_service.IssueRejected as exc:
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+
+    @app.get("/v1/organizations/{organization_id}/projects/{project_id}/issues/{issue_id}")
+    def get_project_issue(
+        organization_id: str, project_id: str, issue_id: str,
+        actor: CurrentActor = Depends(current_actor),
+        session: Session = Depends(get_session),
+    ) -> dict[str, object]:
+        membership_for(session, organization_id, actor)
+        try:
+            return issue_service.get_issue(session, organization_id, project_id, issue_id)
+        except issue_service.IssueRejected as exc:
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+
+    @app.patch("/v1/organizations/{organization_id}/projects/{project_id}/issues/{issue_id}")
+    def patch_project_issue(
+        organization_id: str, project_id: str, issue_id: str,
+        body: IssuePatchRequest,
+        actor: CurrentActor = Depends(current_actor),
+        session: Session = Depends(get_session),
+    ) -> dict[str, object]:
+        membership = writer_for(session, organization_id, actor)
+        values = body.model_dump(exclude_unset=True)
+        expected_version = values.pop("expected_version")
+        reason = values.pop("reason", None)
+        try:
+            issue = issue_service.update_issue(
+                session, organization_id, project_id, issue_id,
+                actor_id=actor.user_id, actor_role=membership.role,
+                expected_version=expected_version, changes=values, reason=reason,
+            )
+            session.commit()
+            return issue_service.get_issue(session, organization_id, project_id, issue.id)
+        except issue_service.IssueRejected as exc:
+            session.rollback()
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+
+    @app.get("/v1/organizations/{organization_id}/projects/{project_id}/issues/{issue_id}/activity")
+    def project_issue_activity(
+        organization_id: str, project_id: str, issue_id: str,
+        cursor: str | None = None, limit: int = 25,
+        actor: CurrentActor = Depends(current_actor),
+        session: Session = Depends(get_session),
+    ) -> dict[str, object]:
+        membership_for(session, organization_id, actor)
+        try:
+            return issue_service.list_issue_activity(
+                session, organization_id, project_id, issue_id,
+                cursor=cursor, limit=limit,
+            )
+        except issue_service.IssueRejected as exc:
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+
+    @app.post("/v1/organizations/{organization_id}/projects/{project_id}/issues/{issue_id}/comments")
+    def comment_project_issue(
+        organization_id: str, project_id: str, issue_id: str,
+        body: IssueCommentRequest,
+        idempotency_key: str = Header(alias="Idempotency-Key"),
+        actor: CurrentActor = Depends(current_actor),
+        session: Session = Depends(get_session),
+    ) -> dict[str, object]:
+        membership = writer_for(session, organization_id, actor)
+        try:
+            activity = issue_service.add_issue_comment(
+                session, organization_id, project_id, issue_id,
+                actor_id=actor.user_id, actor_role=membership.role,
+                text=body.text, idempotency_key=idempotency_key,
+            )
+            session.commit()
+            return {"id": activity.id, "event_type": activity.event_type,
+                    "comment": activity.comment, "created_at": activity.created_at.isoformat()}
+        except issue_service.IssueRejected as exc:
+            session.rollback()
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+
+    @app.put("/v1/organizations/{organization_id}/projects/{project_id}/baseline")
+    def put_project_baseline(
+        organization_id: str, project_id: str, body: BaselineRequest,
+        actor: CurrentActor = Depends(current_actor),
+        session: Session = Depends(get_session),
+    ) -> dict[str, object]:
+        writer_for(session, organization_id, actor)
+        try:
+            settings = comparison_service.set_baseline(
+                session, organization_id, project_id, body.scan_id,
+                actor_id=actor.user_id, expected_version=body.expected_version,
+            )
+            session.commit()
+            return comparison_service.get_baseline(session, organization_id, project_id) or {
+                "project_id": project_id, "baseline_scan_id": settings.baseline_scan_id,
+                "version": settings.version,
+            }
+        except comparison_service.ComparisonRejected as exc:
+            session.rollback()
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+
+    @app.get("/v1/organizations/{organization_id}/projects/{project_id}/baseline")
+    def get_project_baseline(
+        organization_id: str, project_id: str,
+        actor: CurrentActor = Depends(current_actor),
+        session: Session = Depends(get_session),
+    ) -> dict[str, object]:
+        membership_for(session, organization_id, actor)
+        return comparison_service.get_baseline(session, organization_id, project_id) or {}
+
+    @app.get("/v1/organizations/{organization_id}/projects/{project_id}/assessment-comparisons")
+    def project_assessment_comparison(
+        organization_id: str, project_id: str,
+        baseline_scan_id: str, candidate_scan_id: str, limit: int = 200,
+        actor: CurrentActor = Depends(current_actor),
+        session: Session = Depends(get_session),
+    ) -> dict[str, object]:
+        membership_for(session, organization_id, actor)
+        try:
+            return comparison_service.compare_scans(
+                session, organization_id, project_id, baseline_scan_id,
+                candidate_scan_id, limit=limit,
+            )
+        except comparison_service.ComparisonRejected as exc:
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+
     @app.post("/v1/organizations/{organization_id}/projects/{project_id}/uploads", status_code=201)
     def post_upload_grant(
         organization_id: str,
@@ -537,15 +725,16 @@ def create_app(settings: Settings) -> FastAPI:
         organization_id: str, project_id: str, request: StartWebProofRequest,
         actor: CurrentActor = Depends(current_actor), session: Session = Depends(get_session),
     ) -> dict[str, str]:
-        if (not settings.dynamic_scans_enabled or not settings.native_runner_ready
-                or not runner_available(session, url=True)):
+        if (not settings.dynamic_scans_enabled or not (
+                settings.local_hexstrike_enabled and local_worker_available(session)
+                or settings.native_runner_ready and runner_available(session, url=True))):
             raise HTTPException(status_code=503, detail="website scanning is not available")
         try:
             proof, token = start_web_proof(session, organization_id, project_id,
                                            actor.user_id, request.target_url)
             result = {"id": proof.id, "origin": proof.origin, "token": token,
-                      "verification_url": f"{proof.origin}/.well-known/pentrai-verification/{proof.id}",
-                      "expires_at": proof.expires_at.isoformat()}
+                      "record_type": "TXT", "dns_name": dns_record_name(proof.origin),
+                      "dns_value": token, "expires_at": proof.expires_at.isoformat()}
             session.commit()
             return result
         except WebTargetRejected as exc:
@@ -557,8 +746,9 @@ def create_app(settings: Settings) -> FastAPI:
         organization_id: str, project_id: str, proof_id: str,
         actor: CurrentActor = Depends(current_actor), session: Session = Depends(get_session),
     ) -> dict[str, str]:
-        if (not settings.dynamic_scans_enabled or not settings.native_runner_ready
-                or not runner_available(session, url=True)):
+        if (not settings.dynamic_scans_enabled or not (
+                settings.local_hexstrike_enabled and local_worker_available(session)
+                or settings.native_runner_ready and runner_available(session, url=True))):
             raise HTTPException(status_code=503, detail="website scanning is not available")
         try:
             proof = verify_web_proof(session, organization_id, project_id, actor.user_id, proof_id)
@@ -579,23 +769,21 @@ def create_app(settings: Settings) -> FastAPI:
         actor: CurrentActor = Depends(current_actor),
         session: Session = Depends(get_session),
     ) -> dict[str, str]:
-        if request.target_url and (not settings.dynamic_scans_enabled
-                                   or not settings.native_runner_ready
-                                   or not runner_available(session, url=True)):
+        if request.target_url and (not settings.dynamic_scans_enabled or not (
+                settings.local_hexstrike_enabled and local_worker_available(session)
+                or settings.native_runner_ready and runner_available(session, url=True))):
             raise HTTPException(status_code=503, detail="website scanning is not available")
-        if (not settings.local_static_enabled
-                and not (settings.local_hexstrike_enabled and local_worker_available(session))
+        if (not (settings.local_hexstrike_enabled and local_worker_available(session))
                 and (not settings.native_runner_ready or not runner_available(session))):
             raise HTTPException(status_code=503, detail="Assessment execution is not available. Ask your administrator to start the assessment service and check Docker, database access, and model API configuration.")
-        execution_backend = ("local_static" if settings.local_static_enabled else
-                             "hexstrike_local" if settings.local_hexstrike_enabled else "hexstrike")
+        execution_backend = "hexstrike_local" if settings.local_hexstrike_enabled else "hexstrike"
         try:
             scan = create_scan(
                 session, organization_id, project_id, actor.user_id,
                 request.source_artifact_id,
                 scope_note=request.scope_note, profile=request.profile,
                 model_id=request.model_id,
-                authorized=request.authorized, idempotency_key=idempotency_key,
+                idempotency_key=idempotency_key,
                 target_url=request.target_url, web_target_proof_id=request.web_target_proof_id,
                 execution_backend=execution_backend,
             )
@@ -704,6 +892,7 @@ def create_app(settings: Settings) -> FastAPI:
                                 (reservation.settled_at or reservation.released_at) else
                                 reservation.metered_credits if reservation else 0),
             "state": scan.state.value, "dynamic_authorized": scan.dynamic_authorized,
+            "retry_supported": scan.execution_backend in ACTIVE_EXECUTION_BACKENDS,
             "scope_note": scan.scope_note,
             "target_url": scan.target_url,
             "created_at": (scan.created_at.replace(tzinfo=timezone.utc)
@@ -758,6 +947,11 @@ def create_app(settings: Settings) -> FastAPI:
         session.add(OutboxEvent(organization_id=organization_id, scan_id=scan_id,
                                 kind="scan.cancel", payload={"scan_id": scan_id}))
         from .events import append_visible_event
+        if queued:
+            # The worker may still be mid-run. Preserve progress now so the
+            # cancelled run is not left without any customer-visible result.
+            from .partial_reports import create_partial_report
+            create_partial_report(session, scan, "cancelled")
         append_visible_event(session, scan_id, organization_id, "status", "Assessment cancelled")
         session.commit()
         return {"id": scan.id, "state": scan.state.value}
@@ -774,6 +968,8 @@ def create_app(settings: Settings) -> FastAPI:
             raise HTTPException(status_code=403, detail="scan retry not authorized")
         if not idempotency_key or len(idempotency_key) > 200:
             raise HTTPException(status_code=400, detail="bounded idempotency key required")
+        if original.execution_backend not in ACTIVE_EXECUTION_BACKENDS:
+            raise HTTPException(status_code=409, detail="This assessment can no longer be retried. Start a new assessment.")
         prior = session.scalar(select(IdempotencyRecord).where(
             IdempotencyRecord.organization_id == organization_id, IdempotencyRecord.key == idempotency_key))
         if prior is not None:
@@ -788,7 +984,6 @@ def create_app(settings: Settings) -> FastAPI:
         if ((original.execution_backend == "hexstrike"
              and (not settings.native_runner_ready or not runner_available(session,
                                                         url=bool(original.target_url))))
-                or (original.execution_backend == "local_static" and not settings.local_static_enabled)
                 or (original.execution_backend == "hexstrike_local"
                     and (not settings.local_hexstrike_enabled or not local_worker_available(session)))
                 or (original.target_url and not settings.dynamic_scans_enabled)):
@@ -799,17 +994,14 @@ def create_app(settings: Settings) -> FastAPI:
                     or proof.project_id != original.project_id or proof.verified_until is None
                     or utcnow() >= _aware(proof.verified_until)):
                 raise HTTPException(status_code=409, detail="web target proof expired; verify the site again")
-        if original.execution_backend != "local_static":
-            try:
-                authority = active_authorization(session, organization_id,
-                                                 source=bool(original.source_artifact_id),
-                                                 url=bool(original.target_url))
-            except OrganizationAuthorizationRejected as exc:
-                raise HTTPException(status_code=403, detail=str(exc)) from exc
-        else:
-            authority = None
+        try:
+            authority = active_authorization(session, organization_id,
+                                             source=bool(original.source_artifact_id),
+                                             url=bool(original.target_url))
+        except OrganizationAuthorizationRejected as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         new_scan = Scan(organization_id=organization_id, project_id=original.project_id,
-                        authorization_id=authority.id if authority else None,
+                        authorization_id=authority.id,
                         source_artifact_id=original.source_artifact_id, source_digest=original.source_digest,
                         target_url=original.target_url, web_target_proof_id=original.web_target_proof_id,
                         scope_digest=original.scope_digest, scope_note=original.scope_note, profile=original.profile,
@@ -820,12 +1012,11 @@ def create_app(settings: Settings) -> FastAPI:
                         execution_backend=original.execution_backend, state=ScanState.AUTHORIZED)
         session.add(new_scan)
         session.flush()
-        if original.execution_backend != "local_static":
-            try:
-                reserve_scan_credits(session, new_scan)
-            except CreditRejected as exc:
-                session.rollback()
-                raise HTTPException(status_code=402, detail=str(exc)) from exc
+        try:
+            reserve_scan_credits(session, new_scan)
+        except CreditRejected as exc:
+            session.rollback()
+            raise HTTPException(status_code=402, detail=str(exc)) from exc
         audit = AuditEvent(organization_id=organization_id, scan_id=new_scan.id, actor_id=actor.user_id,
                            action="scan.retry", payload={"previous_scan_id": scan_id})
         session.add(audit)
@@ -853,6 +1044,11 @@ def create_app(settings: Settings) -> FastAPI:
             ScanFinding.organization_id == organization_id,
             ScanFinding.scan_id == scan_id,
         ).order_by(ScanFinding.advisory_id, ScanFinding.dependency)).all()
+        observations = {row.scan_finding_id: row.issue_id for row in session.scalars(
+            select(IssueObservation).where(
+                IssueObservation.organization_id == organization_id,
+                IssueObservation.scan_id == scan_id,
+            )).all()}
         return [{
             "id": finding.id, "state": finding.state, "source": finding.source,
             "dependency": finding.dependency, "advisory_id": finding.advisory_id,
@@ -863,7 +1059,37 @@ def create_app(settings: Settings) -> FastAPI:
             "title": finding.title, "severity": finding.severity,
             "explanation": finding.explanation,
             "evidence_sha256": finding.evidence_sha256 or [],
+            "rule_id": finding.rule_id, "path": finding.path,
+            "start_line": finding.start_line, "end_line": finding.end_line,
+            "symbol": finding.symbol, "package_name": finding.package_name,
+            "package_version": finding.package_version,
+            "location_verified": finding.location_verified,
+            "fingerprint": finding.fingerprint,
+            "issue_id": observations.get(finding.id),
         } for finding in findings]
+
+    @app.get("/v1/organizations/{organization_id}/scans/{scan_id}/findings.sarif")
+    def download_findings_sarif(
+        organization_id: str,
+        scan_id: str,
+        actor: CurrentActor = Depends(current_actor),
+        session: Session = Depends(get_session),
+    ) -> Response:
+        scan = require_scan_reader(session, organization_id, scan_id, actor.user_id)
+        findings = session.scalars(select(ScanFinding).where(
+            ScanFinding.organization_id == organization_id,
+            ScanFinding.scan_id == scan_id,
+        ).order_by(ScanFinding.advisory_id, ScanFinding.dependency)).all()
+        sarif, omitted = build_sarif_log(scan, findings)
+        return Response(
+            content=json.dumps(sarif, ensure_ascii=True),
+            media_type="application/sarif+json",
+            headers={
+                "Content-Disposition": f'attachment; filename="pentrai-{scan.id}.sarif"',
+                "Cache-Control": "no-store",
+                "X-PentrAI-Omitted-Findings": str(omitted),
+            },
+        )
 
     @app.get("/v1/organizations/{organization_id}/scans/{scan_id}/report")
     def get_report(
@@ -871,14 +1097,15 @@ def create_app(settings: Settings) -> FastAPI:
         scan_id: str,
         actor: CurrentActor = Depends(current_actor),
         session: Session = Depends(get_session),
-    ) -> dict[str, str]:
+    ) -> dict[str, object]:
         require_scan_reader(session, organization_id, scan_id, actor.user_id)
         report = session.scalar(select(ScanReport).where(
             ScanReport.organization_id == organization_id, ScanReport.scan_id == scan_id,
         ))
         if report is None:
             raise HTTPException(status_code=404, detail="report not found")
-        return {"id": report.id, "sha256": report.sha256, "markdown": report.markdown}
+        return {"id": report.id, "sha256": report.sha256, "kind": report.kind,
+                "partial_reason": report.partial_reason, "markdown": report.markdown}
 
     @app.get("/v1/organizations/{organization_id}/scans/{scan_id}/report.{format}")
     def download_report(organization_id: str, scan_id: str, format: str,
@@ -894,7 +1121,7 @@ def create_app(settings: Settings) -> FastAPI:
                 select(ScanFinding.title, ScanFinding.advisory_id, ScanFinding.dependency, ScanFinding.severity).where(
                     ScanFinding.organization_id == organization_id,
                     ScanFinding.scan_id == scan_id,
-                    ScanFinding.state == "detected",
+                    ScanFinding.state.in_(("detected", "validated")),
                 ).order_by(ScanFinding.advisory_id, ScanFinding.dependency)
             )
             payload = render_pdf(

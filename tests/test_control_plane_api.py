@@ -12,9 +12,11 @@ from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
-from control_plane.models import Base, Membership, NativeRunnerWorker, Organization, Project, Scan, ScanFinding, ScanReport, SourceArtifact, UploadGrantRecord, User, utcnow
+from control_plane.models import Base, Membership, NativeRunnerWorker, Organization, Project, ProjectIssue, Scan, ScanFinding, ScanReport, ScanState, SourceArtifact, UploadGrantRecord, User, utcnow
 from control_plane.settings import Settings
 from control_plane.credits import grant_credits
+from control_plane.local_hexstrike_readiness import publish_local_heartbeat
+from control_plane.issues import attach_finding_issue
 
 
 class ControlPlaneApiTests(unittest.TestCase):
@@ -70,7 +72,7 @@ class ControlPlaneApiTests(unittest.TestCase):
         app = create_app(Settings(
             database_url="sqlite+pysqlite:///:memory:", grant_signing_key="k" * 32,
             local_artifact_root=str(self.artifact_dir),
-            local_dev_auth=True, local_static_enabled=True,
+            local_dev_auth=True,
         ))
         app.dependency_overrides[get_session] = self._session
         app.dependency_overrides[current_actor] = lambda: CurrentActor(self.user_id)
@@ -93,6 +95,12 @@ class ControlPlaneApiTests(unittest.TestCase):
                   "accept_terms": True})
         self.assertEqual(200, response.status_code, response.text)
         return response.json()["id"]
+
+    def _enable_local_runner(self):
+        self.client.app.state.settings.local_hexstrike_enabled = True
+        with Session(self.engine) as session:
+            publish_local_heartbeat(session, str(uuid.uuid4()))
+            session.commit()
 
     def test_member_reads_own_project(self):
         response = self.client.get(f"/v1/organizations/{self.org_id}/projects/{self.project_id}")
@@ -129,7 +137,7 @@ class ControlPlaneApiTests(unittest.TestCase):
             lease = create_lease(session, claims, timedelta(minutes=10))
             lease_id = lease.id
             session.commit()
-        event = {"tool": "list_files", "arguments_sha256": "c" * 64,
+        event = {"tool": "read_source_file", "arguments_sha256": "c" * 64,
                  "output_sha256": "d" * 64, "output_chars": 20, "is_error": False}
         payload = {"scan_id": self.scan_id, "organization_id": self.org_id,
                    "lease_id": lease_id, "scope_digest": "b" * 64,
@@ -140,14 +148,31 @@ class ControlPlaneApiTests(unittest.TestCase):
         route = "/internal/runner-results"
         self.assertEqual(403, self.client.post(route, json=payload,
                                                 headers={"Authorization": "Bearer invalid"}).status_code)
+        legacy_payload = {**payload, "events": [{**event, "tool": "list_files"}]}
+        self.assertEqual(403, self.client.post(route, json=legacy_payload,
+                         headers={"Authorization": f"Bearer {token}"}).status_code)
         response = self.client.post(route, json=payload,
                                     headers={"Authorization": f"Bearer {token}"})
         self.assertEqual(200, response.status_code, response.text)
         self.assertEqual(response.json(), self.client.post(
             route, json=payload, headers={"Authorization": f"Bearer {token}"}).json())
+        with Session(self.engine) as session:
+            report = session.get(ScanReport, response.json()["report_id"])
+            self.assertIn("Source review tool calls: 1.", report.markdown)
+            sections = report.markdown.split("\n\n")
+            sections[1] = sections[1].replace("Source review", "HexStrike")
+            sections[2] = "HexStrike tool calls: 1."
+            del sections[3]
+            report.markdown = "\n\n".join(sections)
+            report.sha256 = hashlib.sha256(report.markdown.encode("utf-8")).hexdigest()
+            legacy_digest = report.sha256
+            session.commit()
+        replay = self.client.post(route, json=legacy_payload, headers={"Authorization": f"Bearer {token}"})
+        self.assertEqual(200, replay.status_code, replay.text)
+        self.assertEqual(legacy_digest, replay.json()["sha256"])
         findings = self.client.get(f"/v1/organizations/{self.org_id}/scans/{self.scan_id}/findings")
         self.assertEqual(200, findings.status_code)
-        self.assertEqual("hexstrike", findings.json()[0]["source"])
+        self.assertEqual("source_review", findings.json()[0]["source"])
         self.assertEqual("Model-written explanation of the tool result.",
                          findings.json()[0]["explanation"])
 
@@ -252,17 +277,20 @@ class ControlPlaneApiTests(unittest.TestCase):
         self.assertEqual(404, response.status_code)
 
     def test_post_scan_is_idempotent_and_tenant_scoped(self):
+        self._enable_local_runner()
+        self._authorize_org()
         path = f"/v1/organizations/{self.org_id}/projects/{self.project_id}/scans"
         body = {
             "source_artifact_id": self.artifact_id,
-            "scope_note": "owned source for static review",
+            "scope_note": "owned source for review",
             "profile": "standard",
-            "authorized": True,
         }
         headers = {"Idempotency-Key": "api-create-1"}
         first = self.client.post(path, json=body, headers=headers)
         self.assertEqual(201, first.status_code, first.text)
         self.assertEqual("authorized", first.json()["state"])
+        scan = self.client.get(f"/v1/organizations/{self.org_id}/scans/{first.json()['id']}")
+        self.assertTrue(scan.json()["retry_supported"])
         again = self.client.post(path, json=body, headers=headers)
         self.assertEqual(first.json(), again.json())
         changed = self.client.post(path, json={**body, "profile": "deep"}, headers=headers)
@@ -274,20 +302,15 @@ class ControlPlaneApiTests(unittest.TestCase):
         self.assertEqual(400, foreign.status_code)
 
     def test_local_hexstrike_requires_live_worker_heartbeat(self):
-        from control_plane.local_hexstrike_readiness import publish_local_heartbeat
-
         settings = self.client.app.state.settings
-        settings.local_static_enabled = False
         settings.local_hexstrike_enabled = True
         path = f"/v1/organizations/{self.org_id}/projects/{self.project_id}/scans"
         body = {"source_artifact_id": self.artifact_id, "scope_note": "owned source",
-                "profile": "quick", "authorized": True}
+                "profile": "quick"}
         self.assertFalse(self.client.get("/v1/capabilities").json()["source_scans_available"])
         self.assertEqual(503, self.client.post(path, json=body,
                          headers={"Idempotency-Key": "local-no-worker"}).status_code)
-        with Session(self.engine) as session:
-            publish_local_heartbeat(session, str(uuid.uuid4()))
-            session.commit()
+        self._enable_local_runner()
         self._authorize_org()
         self.assertTrue(self.client.get("/v1/capabilities").json()["source_scans_available"])
         created = self.client.post(path, json=body,
@@ -297,18 +320,12 @@ class ControlPlaneApiTests(unittest.TestCase):
             self.assertEqual("hexstrike_local", session.get(Scan, created.json()["id"]).execution_backend)
 
     def test_org_authorization_revokes_pending_native_scan(self):
-        from control_plane.local_hexstrike_readiness import publish_local_heartbeat
         from control_plane.models import ScanState
 
-        settings = self.client.app.state.settings
-        settings.local_static_enabled = False
-        settings.local_hexstrike_enabled = True
-        with Session(self.engine) as session:
-            publish_local_heartbeat(session, str(uuid.uuid4()))
-            session.commit()
+        self._enable_local_runner()
         path = f"/v1/organizations/{self.org_id}/projects/{self.project_id}/scans"
         body = {"source_artifact_id": self.artifact_id, "scope_note": "owned source",
-                "profile": "quick", "authorized": False}
+                "profile": "quick"}
         denied = self.client.post(path, json=body, headers={"Idempotency-Key": "before-org-auth"})
         self.assertEqual(400, denied.status_code)
         authorization_id = self._authorize_org()
@@ -327,14 +344,11 @@ class ControlPlaneApiTests(unittest.TestCase):
                                  headers={"Idempotency-Key": "retry-without-org-auth"})
         self.assertEqual(403, retry.status_code)
 
-    def test_native_scan_is_persistently_routed_away_from_local_worker(self):
-        from control_plane.local_worker import run_once
-
+    def test_native_scan_and_retry_target_cluster_runner(self):
         path = f"/v1/organizations/{self.org_id}/projects/{self.project_id}/scans"
         body = {"source_artifact_id": self.artifact_id, "scope_note": "owned source",
-                "profile": "standard", "authorized": True}
+                "profile": "standard"}
         settings = self.client.app.state.settings
-        settings.local_static_enabled = False
         unavailable = self.client.post(path, json=body,
                                        headers={"Idempotency-Key": "native-unavailable"})
         self.assertEqual(503, unavailable.status_code)
@@ -352,9 +366,6 @@ class ControlPlaneApiTests(unittest.TestCase):
         with Session(self.engine) as session:
             scan = session.get(Scan, created.json()["id"])
             self.assertEqual("hexstrike", scan.execution_backend)
-        with self.assertRaisesRegex(ValueError, "authorized static scan not found"):
-            run_once(self.engine, self.org_id, created.json()["id"], b"k" * 32,
-                     None, None, self.artifact_dir)
         with Session(self.engine) as session:
             from control_plane.models import ScanState
             session.get(Scan, created.json()["id"]).state = ScanState.FAILED
@@ -367,15 +378,33 @@ class ControlPlaneApiTests(unittest.TestCase):
         with Session(self.engine) as session:
             self.assertEqual("hexstrike", session.get(Scan, retried.json()["id"]).execution_backend)
 
+    def test_retired_scan_is_readable_and_cannot_be_retried(self):
+        from control_plane.models import ScanState
+
+        self._enable_local_runner()
+        self._authorize_org()
+        with Session(self.engine) as session:
+            scan = session.get(Scan, self.scan_id)
+            scan.execution_backend = "local_static"
+            scan.state = ScanState.FAILED
+            session.commit()
+        path = f"/v1/organizations/{self.org_id}/scans/{self.scan_id}"
+        detail = self.client.get(path)
+        self.assertEqual(200, detail.status_code)
+        self.assertFalse(detail.json()["retry_supported"])
+        self.assertEqual("failed", detail.json()["progress"]["health"])
+        self.assertIn("Start a new assessment", detail.json()["progress"]["message"])
+        response = self.client.post(f"{path}/retry", headers={"Idempotency-Key": "retired-scan"})
+        self.assertEqual(409, response.status_code, response.text)
+
     def test_web_scan_gate_and_verified_url_only_submission(self):
         prefix = f"/v1/organizations/{self.org_id}/projects/{self.project_id}"
         url_body = {"target_url": "https://example.com/app", "scope_note": "owned website",
-                    "profile": "standard", "authorized": True}
+                    "profile": "standard"}
         self.assertFalse(self.client.get("/v1/capabilities").json()["web_scans_available"])
         self.assertEqual(503, self.client.post(f"{prefix}/scans", json=url_body,
                          headers={"Idempotency-Key": "url-disabled"}).status_code)
         self.client.app.state.settings.dynamic_scans_enabled = True
-        self.client.app.state.settings.local_static_enabled = False
         self.client.app.state.settings.native_runner_ready = True
         with Session(self.engine) as session:
             session.add(NativeRunnerWorker(id=str(uuid.uuid4()), heartbeat_at=utcnow(),
@@ -385,6 +414,10 @@ class ControlPlaneApiTests(unittest.TestCase):
                                  json={"target_url": url_body["target_url"]})
         self.assertEqual(201, proof.status_code, proof.text)
         proof_data = proof.json()
+        self.assertEqual("TXT", proof_data["record_type"])
+        self.assertEqual("_pentrai-verification.example.com", proof_data["dns_name"])
+        self.assertEqual(proof_data["token"], proof_data["dns_value"])
+        self.assertNotIn("verification_url", proof_data)
         from control_plane.web_targets import verify_web_proof as real_verify
         def verified(session, organization_id, project_id, actor_id, proof_id):
             return real_verify(session, organization_id, project_id, actor_id, proof_id,
@@ -402,6 +435,8 @@ class ControlPlaneApiTests(unittest.TestCase):
         self.assertTrue(scan.json()["dynamic_authorized"])
 
     def test_local_upload_to_authorized_scan(self):
+        self._enable_local_runner()
+        self._authorize_org()
         payload = b"PK\x03\x04fixture"
         prefix = f"/v1/organizations/{self.org_id}"
         grant = self.client.post(
@@ -425,7 +460,7 @@ class ControlPlaneApiTests(unittest.TestCase):
             f"{prefix}/projects/{self.project_id}/scans",
             json={
                 "source_artifact_id": finalized.json()["id"], "scope_note": "owned fixture",
-                "profile": "standard", "authorized": True,
+                "profile": "standard",
             },
             headers={"Idempotency-Key": "local-scan"},
         )
@@ -458,11 +493,19 @@ class ControlPlaneApiTests(unittest.TestCase):
 
     def test_findings_and_report_are_tenant_scoped(self):
         with Session(self.engine) as session:
+            session.get(Scan, self.scan_id).execution_backend = "local_static"
             session.add(ScanFinding(
                 organization_id=self.org_id, scan_id=self.scan_id,
                 state="detected", source="sca", dependency="Flask@2.0.3",
                 advisory_id="CVE-2024-0001", source_manifest="requirements.txt",
                 scanner_version="2.0", database_version="fixture", scanner_output_sha256="d" * 64,
+            ))
+            session.add(ScanFinding(
+                organization_id=self.org_id, scan_id=self.scan_id,
+                state="validated", source="hexstrike", dependency="",
+                advisory_id="HS-VALIDATED", source_manifest="app.py",
+                scanner_version="HexStrike MCP", database_version="",
+                scanner_output_sha256="f" * 64, title="Validated fixture issue", severity="high",
             ))
             session.add(ScanReport(
                 organization_id=self.org_id, scan_id=self.scan_id,
@@ -480,9 +523,16 @@ class ControlPlaneApiTests(unittest.TestCase):
         self.assertEqual(200, pdf.status_code)
         self.assertEqual("application/pdf", pdf.headers["content-type"])
         self.assertEqual(f'attachment; filename="pentrai-{self.scan_id}.pdf"', pdf.headers["content-disposition"])
-        self.assertIn(b"(DETECTED FINDINGS)", pdf.content)
+        self.assertIn(b"(RECORDED FINDINGS)", pdf.content)
         self.assertIn(b"(Unspecified)", pdf.content)
+        self.assertIn(b"(2) Tj ET", pdf.content)
         self.assertIn(self.scan_id.encode("ascii"), pdf.content)
+        markdown = self.client.get(f"{prefix}/report.md")
+        self.assertEqual(200, markdown.status_code)
+        self.assertEqual("# Static report\n", markdown.text)
+        docx = self.client.get(f"{prefix}/report.docx")
+        self.assertEqual(200, docx.status_code)
+        self.assertTrue(docx.content.startswith(b"PK"))
         foreign = self.client.get(
             f"/v1/organizations/{self.other_org_id}/scans/{self.scan_id}/report"
         )
@@ -490,6 +540,179 @@ class ControlPlaneApiTests(unittest.TestCase):
         self.assertEqual(404, self.client.get(
             f"/v1/organizations/{self.other_org_id}/scans/{self.scan_id}/report.pdf"
         ).status_code)
+
+    def test_issue_inbox_and_triage_routes(self):
+        with Session(self.engine) as session:
+            scan = session.get(Scan, self.scan_id)
+            scan.state = ScanState.COMPLETED
+            finding = ScanFinding(
+                organization_id=self.org_id, scan_id=self.scan_id, state="detected",
+                source="hexstrike", dependency="", advisory_id="HS-ISSUE-1",
+                source_manifest="", scanner_version="HexStrike MCP", database_version="",
+                scanner_output_sha256="d" * 64, title="SQL injection in search",
+                severity="high", explanation="Raw query concatenation.",
+                evidence_sha256=["d" * 64], rule_id="PENTRAI.SQLI",
+                path="app.py", start_line=10, end_line=12, symbol="search",
+                location_verified=True,
+            )
+            session.add(finding)
+            session.flush()
+            attach_finding_issue(session, scan, finding)
+            session.add(ScanReport(
+                organization_id=self.org_id, scan_id=self.scan_id,
+                markdown="# Complete report\n", sha256="e" * 64, kind="complete",
+                coverage={"complete": True, "partitions": ["source"]},
+            ))
+            session.commit()
+
+        base = f"/v1/organizations/{self.org_id}/projects/{self.project_id}/issues"
+        listed = self.client.get(base)
+        self.assertEqual(200, listed.status_code, listed.text)
+        self.assertEqual(1, len(listed.json()["issues"]))
+        issue_id = listed.json()["issues"][0]["id"]
+        self.assertEqual("open", listed.json()["issues"][0]["triage_state"])
+
+        detail = self.client.get(f"{base}/{issue_id}")
+        self.assertEqual(200, detail.status_code, detail.text)
+        self.assertEqual("app.py", detail.json()["observations"][0]["path"])
+        self.assertEqual(10, detail.json()["observations"][0]["start_line"])
+        self.assertEqual(self.scan_id, detail.json()["observations"][0]["scan_id"])
+
+        updated = self.client.patch(
+            f"{base}/{issue_id}",
+            json={"expected_version": 1, "triage_state": "in_progress",
+                  "reason": "Assigned for remediation"},
+        )
+        self.assertEqual(200, updated.status_code, updated.text)
+        self.assertEqual("in_progress", updated.json()["triage_state"])
+        self.assertEqual(2, updated.json()["version"])
+        stale = self.client.patch(
+            f"{base}/{issue_id}",
+            json={"expected_version": 1, "triage_state": "resolved", "reason": "stale"},
+        )
+        self.assertEqual(409, stale.status_code)
+
+        comment = self.client.post(
+            f"{base}/{issue_id}/comments", json={"text": "Owner notified."},
+            headers={"Idempotency-Key": "comment-one"},
+        )
+        self.assertEqual(200, comment.status_code, comment.text)
+        replay = self.client.post(
+            f"{base}/{issue_id}/comments", json={"text": "Owner notified."},
+            headers={"Idempotency-Key": "comment-one"},
+        )
+        self.assertEqual(comment.json()["id"], replay.json()["id"])
+        activity = self.client.get(f"{base}/{issue_id}/activity")
+        self.assertEqual(200, activity.status_code, activity.text)
+        self.assertGreaterEqual(len(activity.json()["activity"]), 2)
+
+        foreign = self.client.get(
+            f"/v1/organizations/{self.other_org_id}/projects/{self.foreign_id}/issues")
+        self.assertEqual(404, foreign.status_code)
+
+    def test_baseline_comparison_and_sarif_routes(self):
+        with Session(self.engine) as session:
+            baseline = session.get(Scan, self.scan_id)
+            baseline.state = ScanState.COMPLETED
+            baseline_finding = ScanFinding(
+                organization_id=self.org_id, scan_id=baseline.id, state="detected",
+                source="hexstrike", dependency="", advisory_id="HS-BASE-1",
+                source_manifest="", scanner_version="HexStrike MCP", database_version="",
+                scanner_output_sha256="a" * 64, title="SQL injection in search",
+                severity="high", explanation="Raw query.", evidence_sha256=["a" * 64],
+                rule_id="PENTRAI.SQLI", path="app.py", start_line=10, end_line=12,
+                symbol="search", location_verified=True,
+            )
+            session.add(baseline_finding)
+            session.flush()
+            attach_finding_issue(session, baseline, baseline_finding)
+            session.add(ScanReport(
+                organization_id=self.org_id, scan_id=baseline.id, markdown="# Baseline\n",
+                sha256="b" * 64, kind="complete",
+                coverage={"complete": True, "partitions": ["source"]},
+            ))
+            candidate = Scan(
+                organization_id=self.org_id, project_id=self.project_id,
+                source_digest="c" * 64, scope_digest="d" * 64, profile="standard",
+                state=ScanState.COMPLETED,
+            )
+            session.add(candidate)
+            session.flush()
+            recurring = ScanFinding(
+                organization_id=self.org_id, scan_id=candidate.id, state="detected",
+                source="hexstrike", dependency="", advisory_id="HS-CAND-1",
+                source_manifest="", scanner_version="HexStrike MCP", database_version="",
+                scanner_output_sha256="e" * 64, title="SQL injection in search",
+                severity="high", explanation="Raw query.", evidence_sha256=["e" * 64],
+                rule_id="PENTRAI.SQLI", path="app.py", start_line=12, end_line=14,
+                symbol="search", location_verified=True,
+            )
+            new = ScanFinding(
+                organization_id=self.org_id, scan_id=candidate.id, state="detected",
+                source="hexstrike", dependency="", advisory_id="HS-CAND-2",
+                source_manifest="", scanner_version="HexStrike MCP", database_version="",
+                scanner_output_sha256="f" * 64, title="Hardcoded password",
+                severity="medium", explanation="Secret in source.", evidence_sha256=["f" * 64],
+                rule_id="PENTRAI.SECRET", path="config.py", start_line=3, end_line=3,
+                symbol="PASSWORD", location_verified=True,
+            )
+            session.add_all([recurring, new])
+            session.flush()
+            attach_finding_issue(session, candidate, recurring)
+            attach_finding_issue(session, candidate, new)
+            session.add(ScanReport(
+                organization_id=self.org_id, scan_id=candidate.id, markdown="# Candidate\n",
+                sha256="1" * 64, kind="complete",
+                coverage={"complete": True, "partitions": ["source"]},
+            ))
+            session.commit()
+            baseline_id, candidate_id = baseline.id, candidate.id
+
+        base = f"/v1/organizations/{self.org_id}/projects/{self.project_id}"
+        set_baseline = self.client.put(
+            f"{base}/baseline", json={"scan_id": baseline_id, "expected_version": 0})
+        self.assertEqual(200, set_baseline.status_code, set_baseline.text)
+        self.assertEqual(baseline_id, set_baseline.json()["baseline_scan_id"])
+        compared = self.client.get(
+            f"{base}/assessment-comparisons",
+            params={"baseline_scan_id": baseline_id, "candidate_scan_id": candidate_id},
+        )
+        self.assertEqual(200, compared.status_code, compared.text)
+        payload = compared.json()
+        self.assertTrue(payload["eligible"])
+        self.assertEqual(1, payload["counts"]["recurring"])
+        self.assertEqual(1, payload["counts"]["new_observation"])
+        self.assertEqual(0, payload["counts"]["not_observed"])
+
+        sarif = self.client.get(
+            f"/v1/organizations/{self.org_id}/scans/{candidate_id}/findings.sarif")
+        self.assertEqual(200, sarif.status_code, sarif.text)
+        self.assertEqual("application/sarif+json", sarif.headers["content-type"])
+        self.assertEqual("2.1.0", sarif.json()["version"])
+        self.assertEqual("0", sarif.headers["x-pentrai-omitted-findings"])
+
+    def test_member_removal_unassigns_project_issues(self):
+        with Session(self.engine) as session:
+            developer = User(oidc_subject="test|developer")
+            session.add(developer)
+            session.flush()
+            membership = Membership(organization_id=self.org_id, user_id=developer.id,
+                                    role="developer")
+            session.add(membership)
+            session.flush()
+            issue = ProjectIssue(
+                organization_id=self.org_id, project_id=self.project_id,
+                title="Assigned issue", severity="high", triage_state="open",
+                assignee_membership_id=membership.id,
+            )
+            session.add(issue)
+            session.commit()
+            membership_id, issue_id = membership.id, issue.id
+        response = self.client.delete(
+            f"/v1/organizations/{self.org_id}/members/{membership_id}")
+        self.assertEqual(204, response.status_code, response.text)
+        with Session(self.engine) as session:
+            self.assertIsNone(session.get(ProjectIssue, issue_id).assignee_membership_id)
 
     def test_scan_questions_read_persisted_state_only(self):
         path = f"/v1/organizations/{self.org_id}/scans/{self.scan_id}/questions"

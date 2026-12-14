@@ -138,13 +138,17 @@ def reap_expired_leases(
             if scan is not None and scan.state is ScanState.CANCELLED:
                 release_scan_credits(session, scan)
             if scan is not None and scan.state is ScanState.CLEANUP:
-                report = session.scalar(select(ScanReport.id).where(ScanReport.scan_id == scan.id))
-                scan.state = ScanState.COMPLETED if report is not None else ScanState.FAILED
-                if report is None:
+                report = session.scalar(select(ScanReport).where(ScanReport.scan_id == scan.id))
+                partial = report is not None and report.kind == "partial"
+                scan.state = (ScanState.COMPLETED if report is not None and not partial
+                              else ScanState.FAILED)
+                if report is None or partial:
                     release_scan_credits(session, scan)
-                append_visible_event(session, scan.id, scan.organization_id, "status",
-                                     "Assessment completed" if report is not None
-                                     else "Assessment could not be completed")
+                append_visible_event(
+                    session, scan.id, scan.organization_id, "status",
+                    "Assessment completed" if scan.state is ScanState.COMPLETED
+                    else ("Assessment stopped before completion. A partial report is available."
+                          if partial else "Assessment could not be completed"))
             elif scan is not None and scan.state not in (
                 ScanState.COMPLETED, ScanState.FAILED, ScanState.CANCELLED,
             ):

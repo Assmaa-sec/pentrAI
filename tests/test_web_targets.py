@@ -1,8 +1,9 @@
 from datetime import datetime, timedelta, timezone
 import hashlib
-import socket
 import unittest
 from unittest.mock import patch
+
+import dns.exception
 
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
@@ -13,7 +14,7 @@ from control_plane.organization_authorization import approve_authorization
 from control_plane.models import (Base, Membership, Organization, OutboxEvent,
                                   Project, Scan, SourceArtifact, UploadGrantRecord, User)
 from control_plane.scan_creation import CreateScanRejected, create_scan
-from control_plane.web_targets import (WebTargetRejected, fetch_public_challenge,
+from control_plane.web_targets import (WebTargetRejected, dns_record_name, fetch_dns_challenge,
                                        normalize_target_url, start_web_proof, verify_web_proof)
 
 
@@ -49,13 +50,24 @@ class WebTargetTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(WebTargetRejected):
                 normalize_target_url(value)
 
-    def test_dns_private_answer_rejected_before_connect(self):
-        answer = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))]
-        with patch("control_plane.web_targets.socket.getaddrinfo", return_value=answer):
-            with patch("control_plane.web_targets.socket.create_connection") as connect:
-                with self.assertRaisesRegex(WebTargetRejected, "public"):
-                    fetch_public_challenge("https://example.com", "proof-id")
-                connect.assert_not_called()
+    def test_dns_proof_reads_bounded_txt_record(self):
+        record = type("TxtRecord", (), {"strings": (b"proof-", b"token")})()
+        with patch("control_plane.web_targets.dns.resolver.Resolver") as resolver:
+            resolver.return_value.resolve.return_value = [record]
+            body = fetch_dns_challenge("https://example.com", "proof-id")
+        self.assertEqual(b"proof-token", body)
+        resolver.return_value.resolve.assert_called_once_with(
+            "_pentrai-verification.example.com", "TXT", search=False, raise_on_no_answer=True,
+        )
+
+    def test_dns_proof_requires_domain_and_valid_record(self):
+        self.assertEqual("_pentrai-verification.example.com", dns_record_name("https://example.com"))
+        with self.assertRaisesRegex(WebTargetRejected, "domain"):
+            dns_record_name("https://8.8.8.8")
+        with patch("control_plane.web_targets.dns.resolver.Resolver") as resolver:
+            resolver.return_value.resolve.side_effect = dns.exception.DNSException("synthetic DNS failure")
+            with self.assertRaisesRegex(WebTargetRejected, "could not be read"):
+                fetch_dns_challenge("https://example.com", "proof-id")
 
     def test_proof_binds_url_only_scan_and_grant(self):
         now = datetime.now(timezone.utc)
@@ -64,14 +76,14 @@ class WebTargetTests(unittest.TestCase):
                                             "https://example.com/app", now=now)
             with self.assertRaises(CreateScanRejected):
                 create_scan(session, "org", "project", "owner", None,
-                    scope_note="owned site", profile="standard", authorized=True,
+                    scope_note="owned site", profile="standard",
                     idempotency_key="too-early", target_url="https://example.com/app",
                     web_target_proof_id=proof.id)
             verified = verify_web_proof(session, "org", "project", "owner", proof.id,
                 now=now, fetcher=lambda origin, identifier: token.encode())
             self.assertEqual(verified.origin, "https://example.com")
             scan = create_scan(session, "org", "project", "owner", None,
-                scope_note="owned site", profile="standard", authorized=True,
+                scope_note="owned site", profile="standard",
                 idempotency_key="url-only", target_url="https://example.com/app",
                 web_target_proof_id=proof.id)
             self.assertEqual(scan.source_digest, hashlib.sha256(b"").hexdigest())
@@ -93,7 +105,7 @@ class WebTargetTests(unittest.TestCase):
                                  fetcher=lambda _origin, _identifier: b"wrong")
             with self.assertRaises(CreateScanRejected):
                 create_scan(session, "org", "project", "owner", None,
-                    scope_note="owned", profile="standard", authorized=True,
+                    scope_note="owned", profile="standard",
                     idempotency_key="wrong-origin", target_url="https://other.example.com/",
                     web_target_proof_id=proof.id)
 
@@ -115,7 +127,7 @@ class WebTargetTests(unittest.TestCase):
             verify_web_proof(session, "org", "project", "owner", proof.id,
                              fetcher=lambda _origin, _id: token.encode())
             scan = create_scan(session, "org", "project", "owner", artifact.id,
-                scope_note="both targets", profile="deep", authorized=True,
+                scope_note="both targets", profile="deep",
                 idempotency_key="combined", target_url="https://example.com/app",
                 web_target_proof_id=proof.id)
             self.assertEqual(scan.source_digest, "d" * 64)
