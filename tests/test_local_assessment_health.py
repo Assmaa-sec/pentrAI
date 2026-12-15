@@ -1,6 +1,7 @@
 """Orchestration diagnostics; no Docker daemon or live model is used."""
 from datetime import timedelta
 import asyncio
+from io import StringIO
 import os
 from types import SimpleNamespace
 import unittest
@@ -11,11 +12,11 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from control_plane.assessment_health import AssessmentFailure, observe_local_health
-from control_plane.local_hexstrike_worker import SOURCE_REVIEW_IMAGE, check_local_dependencies, run_once
+from control_plane.local_hexstrike_worker import SOURCE_REVIEW_IMAGE, check_local_dependencies, main, run_once
 from control_plane.local_store import LocalObjectStore
 from control_plane.models import (
-    LocalHexStrikeWorker, OrganizationCreditAccount, RunnerLease, Scan, ScanEvent,
-    ScanReport, ScanState, utcnow,
+    AuditEvent, LocalHexStrikeWorker, OrganizationCreditAccount, PlatformModelPricing,
+    RunnerLease, Scan, ScanCreditReservation, ScanEvent, ScanReport, ScanState, utcnow,
 )
 
 
@@ -48,6 +49,41 @@ class LocalAssessmentHealthTests(unittest.TestCase):
             lease = session.scalar(select(RunnerLease).where(RunnerLease.scan_id == self.scan_id))
             self.assertIsNotNone(lease.cleaned_at)
             self.assertEqual(0, session.get(OrganizationCreditAccount, self.api.org_id).reserved)
+
+    def test_operator_rates_are_audited_and_worker_mismatch_releases_the_reservation(self):
+        with Session(self.api.engine) as session:
+            prior_reserved = session.get(OrganizationCreditAccount, self.api.org_id).reserved
+            session.add(PlatformModelPricing(model_id="managed", label="Fixture pricing",
+                                             prompt_credit_rate=3, completion_credit_rate=5))
+            session.commit()
+
+        with patch.dict(os.environ, {}, clear=True):
+            self.scan_id = self.fixture._upload_scan(profile="standard")
+            worker_cli = ["local_hexstrike_worker", "--organization-id", self.api.org_id, "--scan-id", self.scan_id]
+            settings = self.api.client.app.state.settings
+            with patch("sys.argv", worker_cli), patch("sys.stderr", new_callable=StringIO), \
+                 patch("control_plane.local_hexstrike_worker.Settings.from_env", return_value=settings), \
+                 patch("control_plane.local_hexstrike_worker.create_engine", return_value=self.api.engine), \
+                 patch("control_plane.local_hexstrike_worker.check_local_dependencies") as preflight, \
+                 patch("control_plane.local_hexstrike_worker.run_once") as run:
+                with self.assertRaises(SystemExit) as stopped:
+                    main()
+                self.assertEqual(1, stopped.exception.code)
+                preflight.assert_not_called()
+                run.assert_not_called()
+
+        with Session(self.api.engine) as session:
+            scan = session.get(Scan, self.scan_id)
+            self.assertEqual((3, 5, ScanState.FAILED),
+                             (scan.prompt_credit_rate, scan.completion_credit_rate, scan.state))
+            reservation = session.get(ScanCreditReservation, scan.id)
+            self.assertEqual(400_000, reservation.reserved_credits)
+            self.assertEqual(0, reservation.charged_credits)
+            self.assertIsNotNone(reservation.released_at)
+            self.assertEqual(prior_reserved, session.get(OrganizationCreditAccount, self.api.org_id).reserved)
+            audit = session.scalar(select(AuditEvent).where(AuditEvent.scan_id == scan.id, AuditEvent.action == "scan.create"))
+            self.assertEqual((3, 5), (audit.payload["prompt_credit_rate"], audit.payload["completion_credit_rate"]))
+        self.assertIn("saved credit rates differ", " ".join(self.events()))
 
     def test_provider_errors_have_safe_actionable_messages(self):
         for status, expected in ((401, "authentication"), (403, "authentication"),

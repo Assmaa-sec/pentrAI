@@ -486,7 +486,7 @@ def check_local_dependencies(docker: str, image: str, *, fixture_model: bool = F
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Run bounded source reviews through MCP in Docker")
+    parser = argparse.ArgumentParser(description="Process local PentrAI assessments")
     parser.add_argument("--serve", action="store_true")
     parser.add_argument("--check", action="store_true", help="check configuration and dependencies without starting an assessment")
     parser.add_argument("--organization-id")
@@ -542,9 +542,10 @@ def main() -> None:
                 option = model_options().get(model_id)
             except (ValueError, TypeError) as exc:
                 raise AssessmentFailure("configuration") from exc
-            if (option is None or option.prompt_credit_rate != prompt_rate
-                    or option.completion_credit_rate != completion_rate):
+            if option is None:
                 raise AssessmentFailure("model")
+            if option.prompt_credit_rate != prompt_rate or option.completion_credit_rate != completion_rate:
+                raise AssessmentFailure("model_pricing")
             key = os.getenv(option.key_env, "")
             if not key.strip():
                 raise AssessmentFailure("credential")

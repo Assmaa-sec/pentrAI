@@ -91,8 +91,9 @@ event feed using the last persisted event sequence.
 For a native HexStrike scan, the organization owner first opens Administration
 and records the approved source or website assessment scope and duration. They
 must accept the authorization statement. The local bootstrap provisions one
-million token credits for the development organization. Native scan creation
-reserves 20,000, 80,000, or 200,000 credits for quick, standard, or deep work.
+million token credits for the development organization. The default Fast, Medium,
+and Full reservations start from 20,000, 80,000, and 200,000 tokens. The reserved
+credits equal that base size multiplied by the higher of the selected model’s two rates.
 The Credits endpoint and Administration view show available, reserved, and
 provider-metered spent credits. Each model option specifies integer credits per
 input and output token. Credits are an internal unit, not money. The full

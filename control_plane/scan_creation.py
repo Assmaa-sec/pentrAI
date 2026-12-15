@@ -46,7 +46,8 @@ def create_scan(
         raise CreateScanRejected("bounded assessment scope is required")
     if profile not in {"quick", "standard", "deep"}:
         raise CreateScanRejected("unknown scan profile")
-    option = priced_model_options(session)[0].get(model_id)
+    catalog, _ = priced_model_options(session)
+    option = catalog.get(model_id)
     if option is None:
         raise CreateScanRejected("unknown model option")
     if not idempotency_key or len(idempotency_key) > 200:
@@ -147,7 +148,8 @@ def create_scan(
         payload={"source_artifact_id": source_artifact_id, "target_url": normalized_url,
                  "web_target_proof_id": web_target_proof_id, "scope_digest": scope_digest,
                  "profile": profile, "execution_backend": execution_backend,
-                 "model_id": model_id,
+                 "model_id": model_id, "prompt_credit_rate": scan.prompt_credit_rate,
+                 "completion_credit_rate": scan.completion_credit_rate,
                  "organization_authorization_id": authorization.id},
     )
     session.add(audit)

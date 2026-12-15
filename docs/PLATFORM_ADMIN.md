@@ -29,7 +29,7 @@ The API permits HTTP sign-in only for an explicitly enabled local development ap
 
 Customers create tickets and read replies from **Support** in the workspace. A ticket is visible to members of its organization and has one editable reply. Billing uses PentrAI’s internal credit ledger. Provider invoices and payment collection are outside this interface.
 
-Model labels and credit rates apply to new reservations through the existing customer catalog. Existing assessments and retries use their original recorded rates. Configure endpoint URLs, model IDs, provider adapters, and credentials in the deployment environment. The console never returns credential values.
+Model labels and credit rates apply to new reservations through the existing customer catalog. Billing for existing assessments and retries uses their original recorded rates. The assessment creation audit records both rates. If a local assessment’s saved rates differ from the worker’s model pricing, Activity shows a pricing warning and the reservation is released. Configure endpoint URLs, model IDs, provider adapters, and credentials in the deployment environment. The console never returns credential values.
 
 ## Checks
 

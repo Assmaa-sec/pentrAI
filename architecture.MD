@@ -38,8 +38,13 @@ the prompt. If the deadline or a customer cancellation still ends the run, the
 harness persists a labelled partial report from recorded progress and releases
 the unused credit reservation.
 
-Per-mode credit reservations default to 20k, 80k, and 200k. Because the full
-HexStrike catalog is large, deployments may set
+Fast, Medium, and Full use base reservation sizes of 20k, 80k, and 200k tokens.
+The reserved credits equal the base size multiplied by the higher of the selected
+model’s input and output credit rates. Scan creation records those rates on the
+assessment and in its audit entry. A local worker rate mismatch stops the assessment
+before execution, records an Activity warning, and releases the reservation.
+
+Because the full HexStrike catalog is large, deployments may set
 `PENTRAI_PROFILE_CREDITS_JSON` to raise the reservation for Quick, Standard, and
 Deep without changing the model-selected mode or recorded rates.
 

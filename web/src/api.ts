@@ -45,17 +45,68 @@ export type Finding = {
   evidence_sha256: string[]
 }
 
-export type Report = { id: string; sha256: string; markdown: string }
+export type Report = { id: string; sha256: string; markdown: string; kind?: 'complete' | 'partial' }
 export type ScanEvent = { kind: string; summary: string; sequence: number; created_at?: string }
 export type ScanSummary = { id: string; state: string; profile: string; created_at: string }
 export type Project = { id: string; name: string; organization_id: string }
+export type AssessmentCapabilities = { source_scans_available: boolean; web_scans_available: boolean }
+
+const statusMessages: Partial<Record<number, string>> = {
+  400: 'Check the assessment details and try again.',
+  401: 'Your session has expired. Reconnect to your workspace.',
+  402: 'This assessment needs more credits than are available. Contact your workspace administrator.',
+  403: 'You do not have permission to perform this action.',
+  404: 'This item could not be found or is no longer available.',
+  409: 'This action is no longer available. Refresh the assessment and try again.',
+  415: 'Choose a ZIP archive for this upload.',
+  422: 'Check the required fields and try again.',
+  503: 'The service is temporarily unavailable. Contact your workspace administrator if this continues.',
+}
+
+const authorizationRequired = 'An organization owner must approve the assessment scope in Administration.'
+const detailMessages: Partial<Record<string, string>> = {
+  '400:active organization assessment authorization is required': authorizationRequired,
+  '403:active organization assessment authorization is required': authorizationRequired,
+  '400:insufficient assessment credits': statusMessages[402],
+  '400:unknown model option': 'The selected AI model is no longer available. Refresh model options from Projects.',
+  '400:only size-limited ZIP uploads are accepted': 'Choose a nonempty ZIP archive up to 50 MB.',
+  '400:upload exceeds declared size': 'The upload is larger than expected. Check the selected source and try again.',
+  '400:uploaded object digest mismatch': 'The uploaded source differs from the selected file. Select the file again.',
+  '400:current web target proof required': 'This website needs current DNS verification.',
+  '400:web target proof expired': 'The DNS verification record has expired.',
+  '400:web target proof token did not match': 'The published DNS record does not match the expected value.',
+  '503:website scanning is not available': 'Website assessments are currently unavailable.',
+  '503:local artifact storage is not configured': 'Source uploads are currently unavailable. Contact your workspace administrator.',
+}
 
 export function scanPath(organizationId: string, scanId: string): string {
   return `/v1/organizations/${encodeURIComponent(organizationId)}/scans/${encodeURIComponent(scanId)}`
 }
 
+async function request(path: string, init: RequestInit, fallback?: string): Promise<Response> {
+  let response: Response
+  try {
+    response = await fetch(path, init)
+  } catch (cause) {
+    if (cause instanceof Error && cause.name === 'TimeoutError') {
+      throw new Error('PentrAI took too long to respond. Check the current status before trying again.', { cause })
+    }
+    if (cause instanceof TypeError) {
+      throw new Error('Could not reach PentrAI. Check your connection.', { cause })
+    }
+    throw cause
+  }
+  if (response.ok) return response
+
+  // Display known application errors without exposing arbitrary server text.
+  const body: unknown = await response.json().catch(() => null)
+  const detail = body && typeof body === 'object' && 'detail' in body ? body.detail : undefined
+  const message = typeof detail === 'string' ? detailMessages[`${response.status}:${detail}`] : undefined
+  throw new Error(message ?? statusMessages[response.status] ?? fallback ?? 'The request could not be completed. Please try again.')
+}
+
 export async function api<T>(path: string, token: string, init: RequestInit = {}): Promise<T> {
-  const response = await fetch(path, {
+  const response = await request(path, {
     ...init,
     signal: init.signal ? AbortSignal.any([init.signal, AbortSignal.timeout(15000)]) : AbortSignal.timeout(15000),
     headers: {
@@ -64,28 +115,42 @@ export async function api<T>(path: string, token: string, init: RequestInit = {}
       ...init.headers,
     },
   })
-  if (!response.ok) {
-    const messages: Record<number, string> = {
-      400: 'Check the assessment details and try again.',
-      401: 'Your session has expired. Reconnect to your workspace.',
-      402: 'There are not enough assessment credits available.',
-      403: 'You do not have permission to perform this action.',
-      404: 'This item could not be found or is no longer available.',
-      409: 'This action is no longer available. Refresh the assessment and try again.',
-      503: 'The assessment service is temporarily unavailable. Please try again later.',
-    }
-    throw new Error(messages[response.status] || 'The request could not be completed. Please try again.')
-  }
   if (response.status === 204) return undefined as T
-  return response.json() as Promise<T>
+  try {
+    return await response.json() as T
+  } catch (cause) {
+    if (!(cause instanceof SyntaxError)) throw cause
+    throw new Error('PentrAI returned an unreadable response. Check the current status before trying again.', { cause })
+  }
+}
+
+export async function requestResourceId(path: string, token: string, init: RequestInit, missingIdMessage: string): Promise<string> {
+  const body = await api<{ id: unknown } | null>(path, token, init)
+  if (typeof body?.id !== 'string' || !body.id.trim()) throw new Error(missingIdMessage)
+  return body.id
 }
 
 export async function uploadZip(path: string, token: string, file: File): Promise<void> {
-  const response = await fetch(path, {
+  await request(path, {
     method: 'PUT', body: file,
     headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/zip' },
-  })
-  if (!response.ok) throw new Error(`Upload failed (${response.status})`)
+  }, 'The source upload could not be completed. Please try again.')
+}
+
+export async function fetchAssessmentCapabilities(signal: AbortSignal): Promise<AssessmentCapabilities | null> {
+  try {
+    const response = await fetch('/v1/capabilities', {
+      cache: 'no-store', signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]),
+    })
+    if (!response.ok) return null
+    const value = await response.json() as Partial<AssessmentCapabilities> | null
+    if (typeof value?.source_scans_available === 'boolean' && typeof value.web_scans_available === 'boolean') {
+      return value as AssessmentCapabilities
+    }
+  } catch {
+    // Treat an unreachable service or an unreadable response as unknown availability.
+  }
+  return null
 }
 
 export async function followEvents(

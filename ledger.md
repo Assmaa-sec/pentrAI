@@ -2,6 +2,13 @@
 
 Add one dated entry per substantive change set. Group additions, deletions, and implementation updates by outcome. Identify the main affected areas, note migrations or compatibility effects, and record the verification actually performed. Leave routine reads, commands, retries, and minor intermediate edits in Git or task history.
 
+## 2026-12-16 · Assessment feedback and pricing diagnostics
+
+- Recorded both reserved model rates in scan creation audits. Split a worker’s model pricing rejection from a missing model so Activity explains the rate mismatch. Covered the existing pre-execution rejection and credit release with an in-process regression test.
+- Distinguished service checks, service outages, and model availability in the assessment form. Kept the workspace readable when the model catalog is unavailable and translated known submission and upload errors. The form handles unreadable responses and retains the draft until the assessment ID is confirmed. An accepted assessment stays identifiable if loading its details fails.
+- Labelled partial reports in the dashboard and updated assessment terminology and reservation documentation.
+- Verified 176 offline Python tests and 70 subtests, 15 frontend tests, the production web build, a fresh SQLite migration and Alembic schema check, and `git diff --check`. The Python runs supplied the installed `dnspython` 2.9.2 to the project environment because the pinned 2.8.0 was unavailable there. The local `pip check` flagged dependency conflicts involving `mitmproxy` and `pyOpenSSL`. Browser, Docker integration, live provider, and the full Python suite were outside this verification.
+
 ## 2026-12-10 · Developer console
 
 - Added the `/admin` console with readiness, support ticket triage and replies, billing credits, model pricing, and operator audit. Customer workspaces now have a Support view.

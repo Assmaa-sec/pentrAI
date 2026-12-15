@@ -255,12 +255,16 @@ def create_app(settings: Settings) -> FastAPI:
     def list_model_options(organization_id: str, actor: CurrentActor = Depends(current_actor),
                            session: Session = Depends(get_session)) -> list[dict[str, object]]:
         membership_for(session, organization_id, actor)
+        try:
+            catalog, _ = priced_model_options(session)
+        except ValueError as exc:
+            raise HTTPException(status_code=503, detail="model catalog is unavailable") from exc
         return [
             {**option.public(), **({
                 "review_minutes": LOCAL_REVIEW_MINUTES,
                 "review_effort": (DEEPSEEK_REVIEW_EFFORT if option.reasoning_adapter == "deepseek" else None),
             } if settings.local_hexstrike_enabled else {})}
-            for option in priced_model_options(session)[0].values()
+            for option in catalog.values()
         ]
 
     @app.put("/v1/organizations/{organization_id}/assessment-authorization")

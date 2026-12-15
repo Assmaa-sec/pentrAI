@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import unittest
 import hashlib
+import json
 import shutil
 import uuid
 from unittest.mock import patch
@@ -318,6 +319,17 @@ class ControlPlaneApiTests(unittest.TestCase):
         self.assertEqual(201, created.status_code, created.text)
         with Session(self.engine) as session:
             self.assertEqual("hexstrike_local", session.get(Scan, created.json()["id"]).execution_backend)
+
+    def test_invalid_model_catalog_returns_a_safe_unavailable_response(self):
+        entry = {"id": "managed", "label": "Fixture", "provider_model": "fixture",
+                 "base_url": 42, "key_env": "PENTRAI_FIXTURE_KEY",
+                 "prompt_credit_rate": 1, "completion_credit_rate": 1}
+        prefix = f"/v1/organizations/{self.org_id}"
+        with patch.dict("os.environ", {"PENTRAI_MODEL_OPTIONS_JSON": json.dumps([entry])}):
+            response = self.client.get(f"{prefix}/models")
+            self.assertEqual(503, response.status_code)
+            self.assertEqual({"detail": "model catalog is unavailable"}, response.json())
+            self.assertEqual(200, self.client.get(f"{prefix}/projects").status_code)
 
     def test_org_authorization_revokes_pending_native_scan(self):
         from control_plane.models import ScanState

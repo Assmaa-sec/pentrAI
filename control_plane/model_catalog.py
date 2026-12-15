@@ -70,7 +70,8 @@ def model_options() -> dict[str, ModelOption]:
             "prompt_credit_rate", "completion_credit_rate",
         }
         if (not isinstance(item, dict) or not required <= item.keys()
-                or item.keys() - required - {"reasoning_adapter"}):
+                or item.keys() - required - {"reasoning_adapter"}
+                or not isinstance(item["base_url"], str)):
             raise ValueError("model catalog entry is invalid")
         try:
             option = ModelOption(**item)
