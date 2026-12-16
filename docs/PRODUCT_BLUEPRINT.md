@@ -1,5 +1,7 @@
 # PentrAI Product Blueprint
 
+> **December 9, 2026 product direction.** See [ideal.md](../ideal.md) for the current audience, assessment configuration, and first-release scope. Earlier workflow descriptions below record design history.
+
 > **Current scope update (2026-10-30):** The product direction in
 > [HEXSTRIKE_GUI_PLAN.md](HEXSTRIKE_GUI_PLAN.md) supersedes this blueprint where
 > they conflict. PentrAI is a GUI for the full native HexStrike MCP catalog.
@@ -11,12 +13,11 @@
 
 ## Purpose
 
-PentrAI will be a beginner-friendly, authorization-gated application-security
-assessment product. A customer signs in, submits software they own or are
-authorized to test, chooses a model-effort mode when model analysis is available,
-then receives
-evidence-backed findings, remediation patches, and technical and executive
-reports.
+PentrAI is an application security assessment product for small and medium-sized
+companies that lack a dedicated security team. A customer signs in, submits
+software they own or are authorized to assess, chooses a configured provider
+and assessment mode, and receives an evidence-backed report. Vulnerability
+fixes are deferred.
 
 **The product must never claim that software is 100% safe.** Its strongest
 verdict is: *no validated findings within the declared scope, coverage, and

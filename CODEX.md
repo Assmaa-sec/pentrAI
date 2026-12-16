@@ -2,19 +2,17 @@
 
 ## Product mission
 
-PentrAI is a beginner-friendly, authorization-gated software security assessment
-product. Companies submit software, source archives, private Git revisions,
-authorized live URLs, or both source and URL. PentrAI creates a job-owned
-isolated environment, analyzes source without running the uploaded application,
-uses native HexStrike for model-selected tool work, and produces customer reports.
+PentrAI provides on-demand application security assessment for small and
+medium-sized companies that lack the resources for a dedicated security team.
+Authorized staff can submit a source file, folder, archive, or repository
+snapshot, a verified website, or both source and website. They describe the
+target and select an assessment mode. The first release aims to give them an
+evidence-backed assessment report. Vulnerability fixes are a later product phase.
 
-This is a defensive product. Live network activity is allowed only against a
-customer-approved URL after proof of control, with target-bound runner egress
-and separate authorization for disruptive tests. Never probe unrelated systems.
-
-Never claim that an application is “100% safe” or “completely secure.” The
-strongest valid conclusion is: **no validated findings within the declared
-scope, coverage, tools, and budget.**
+Use [ideal.md](ideal.md) for the maintainer's target and
+[architecture.MD](architecture.MD) for current behavior. All assessments require
+authorization. The strongest valid conclusion is **no validated findings within
+the declared scope, coverage, tools, and budget**.
 
 ## Mandatory agent workflow
 
@@ -36,8 +34,8 @@ scope, coverage, tools, and budget.**
    verification, and distinguish implemented behavior from design intent.
 
 Ponytail is a user-level Codex plugin. Grill Me is installed as a Codex skill.
-Ponytail has lifecycle hooks; review/trust them in Codex's
-`/hooks` interface before relying on automatic activation.
+When Ponytail is present, review and trust its exact hook definitions in
+Codex's `/hooks` interface before relying on automatic activation.
 
 ## Mandatory tool handling
 
@@ -49,27 +47,32 @@ attempt to enable it, then (3) use it or report the concrete remaining blocker.
 
 ## Repository map
 
-| Path | Role | Status |
-|---|---|---|
-| `pentrai_server.py` | Rebranded HexStrike Flask tool server | Legacy local engine; do not expose to customers |
-| `pentrai_mcp.py` | Rebranded HexStrike FastMCP client | Legacy agent/MCP bridge; do not expose directly to product users |
-| `pentrai-mcp.json` | Local MCP configuration template | Points an MCP client to the private tool server |
-| `hooks/llm_proxy.py` | OpenAI-compatible LLM proxy and tool-call logging | Legacy experiment/integration support |
-| `hooks/tool_logger_hook.py` | Local tool-call logger | Legacy experiment/integration support |
-| `prompt_generator.py` | Standalone CTF prompt GUI/CLI | Legacy research support, not product UI |
-| `pentrai_pipeline/` | New product pipeline | Scaffold plus implemented ingest/sandbox/harness work |
-| `pentrai_pipeline/contracts.py` | Typed artifacts between stages | Product backbone |
-| `pentrai_pipeline/orchestrator.py` | Stage sequence, authorization gate, teardown | Wired; later stages remain stubs |
-| `pentrai_pipeline/stages/ingest.py` | Folder/ZIP/Git materialization and recipe detection | Implemented; requires additional hardening before production intake |
-| `pentrai_pipeline/stages/sandbox.py` | Docker/Compose deployment and teardown | Development harness only; build isolation is a production gate |
-| `pentrai_pipeline/harness/` | Policy-limited tool interface for job agents | Implemented initial core; not yet wired into recon/operator stages |
-| `guinea_pig/target/` | Deliberately vulnerable Flask target | Internal evaluation target only |
-| `guinea_pig/SOLUTIONS.md` | Ground-truth answer key | Never ingest or expose to the analysis agent |
-| `docs/ARCHITECTURE.md` | Original pipeline design | Product pipeline design reference |
-| `docs/THREAT_MODEL.md` | Existing containment and prompt-injection model | Mandatory reading before sandbox changes |
-| `docs/PRODUCT_BLUEPRINT.md` | Current product architecture and release gates | Primary product-design reference |
-| `docs/RELEASE_ASSURANCE.md` | Internal test and pilot plan | Required before customer rollout |
-| `tests/test_agent_harness.py` | Harness unit tests | Initial test coverage |
+| Path                                 | Role                                                            | Status                                                              |
+| ------------------------------------ | --------------------------------------------------------------- | ------------------------------------------------------------------- |
+| `pentrai_server.py`                  | Rebranded HexStrike Flask tool server                           | Private HexStrike engine                                            |
+| `pentrai_mcp.py`                     | Rebranded HexStrike FastMCP client                              | Private HexStrike MCP bridge                                        |
+| `pentrai-mcp.json`                   | Local MCP configuration template                                | Points an MCP client to the private tool server                     |
+| `hooks/llm_proxy.py`                 | OpenAI-compatible LLM proxy and tool-call logging               | Legacy experiment/integration support                               |
+| `hooks/tool_logger_hook.py`          | Local tool-call logger                                          | Legacy experiment/integration support                               |
+| `prompt_generator.py`                | Standalone CTF prompt GUI/CLI                                   | Legacy research support, not product UI                             |
+| `pentrai_pipeline/`                  | Shared source intake, agent components, and standalone pipeline | See the current architecture map for product wiring                 |
+| `pentrai_pipeline/contracts.py`      | Typed artifacts between stages                                  | Standalone pipeline contracts                                       |
+| `pentrai_pipeline/orchestrator.py`   | Standalone CLI stage sequence, authorization gate, and teardown | Includes unfinished stages                                          |
+| `pentrai_pipeline/stages/ingest.py`  | Folder/ZIP/Git materialization and recipe detection             | Implemented; requires additional hardening before production intake |
+| `pentrai_pipeline/stages/sandbox.py` | Docker/Compose deployment and teardown                          | Development harness only; build isolation is a production gate      |
+| `pentrai_pipeline/harness/`          | Policy-limited tool interface for job agents                    | Implemented initial core; not yet wired into recon/operator stages  |
+| `control_plane/issues.py`            | Durable project issues, observations, triage, and comments      | Implemented with migration `m1expansion`                            |
+| `control_plane/comparison.py`        | Project baselines and coverage-aware assessment comparison      | Implemented; never mutates triage state                             |
+| `control_plane/sarif.py`             | SARIF 2.1.0 export for verified source findings                 | Implemented; omitted findings are reported separately               |
+| `scripts/backfill_issues.py`         | Bounded historical finding-to-issue attachment                  | Implemented and idempotent per observation                          |
+| `web/src/IssuesWorkspace.tsx`        | Findings inbox, triage detail, baseline comparison, SARIF action | Implemented; production build verified                              |
+| `guinea_pig/target/`                 | Deliberately vulnerable Flask target                            | Internal evaluation target only                                     |
+| `guinea_pig/SOLUTIONS.md`            | Ground-truth answer key                                         | Never ingest or expose to the analysis agent                        |
+| `docs/ARCHITECTURE.md`               | Original pipeline design                                        | Product pipeline design reference                                   |
+| `docs/THREAT_MODEL.md`               | Existing containment and prompt-injection model                 | Mandatory reading before sandbox changes                            |
+| `docs/PRODUCT_BLUEPRINT.md`          | Current product architecture and release gates                  | Primary product-design reference                                    |
+| `docs/RELEASE_ASSURANCE.md`          | Internal test and pilot plan                                    | Required before customer rollout                                    |
+| `tests/test_agent_harness.py`        | Harness unit tests                                              | Initial test coverage                                               |
 
 ## History and naming
 
@@ -85,127 +88,84 @@ read-only when historical behavior or capability coverage is unclear; never
 restore or check out historical files over current work without explicit user
 approval.
 
-## Existing engine: what it does
+## HexStrike engine and PentrAI orchestration
 
-The legacy engine has a Flask server on `127.0.0.1:8888` by default and a FastMCP
-client that exposes a large security-tool catalog. It contains roughly 169 MCP
-tools and 176 HTTP routes across reconnaissance, web testing, dependency/cloud
-and container assessment, binary/forensics analysis, CTF/research helpers, and
-tool/process utilities.
-
-The engine is useful because it has already been tested by the team, but it was
-designed as a local single-operator tool. It contains generic shell execution,
-file operations, process controls, and raw tool parameters. Those interfaces
-are never part of the customer API and must not be passed unfiltered to an LLM.
-
-The product uses the full native HexStrike MCP capability inside each isolated
-runner. The model may choose tools, but the runner enforces job scope, network,
-filesystem, resource, and tenant boundaries independently of the model.
+The root engine files are the local copy of the upstream HexStrike server and
+MCP bridge. PentrAI adds the workspace, authorization, job lifecycle, provider
+access, runner isolation, evidence, and reports around that engine. Use
+[the provenance map](architecture.MD#hexstrike-provenance) to locate the
+upstream files and their counterparts. Source-only, website-only, and combined
+assessments share the local job lifecycle and reporting path. Website intake
+requires DNS TXT proof, explicit release enablement, and public IP resolution
+at admission. The runner starts when the configured assessment is dispatched.
+The model writes the Markdown report and owns any security validation claims.
+PentrAI checks the report format and same-run evidence references, then stores
+the report and serves Markdown, PDF, and DOCX exports.
 
 ## Product architecture and boundaries
 
 ```text
 Customer browser/API
     -> control plane (identity, authorization, job policy, audit)
-    -> per-job runner plane (native HexStrike + read-only source and/or approved URL)
+    -> per-job runner plane (HexStrike tools + agent report publication)
     -> artifact plane (encrypted source, evidence, reports, approved patches)
 ```
 
 Rules:
 
-- The control plane never executes customer code or shells out to legacy tools.
+- The control plane never executes customer code or shells out to native tools.
 - Each job has an isolated workspace, runner identity, network, resource budget,
   and cleanup lease.
-- A runner may reach only its approved public target and explicit internal
-  services needed for the job. It may not reach unrelated systems, the control
-  plane, other jobs, cloud metadata, or customer artifact storage directly.
-- The model receives no raw provider key, raw customer credential, or host path.
-  It may call native HexStrike command and file tools inside the job runner.
+- Local development runners use Docker bridge networking with outbound access.
+  A verified website's resolved address is added as a hostname mapping. Scoped
+  production networking remains a separate release gate.
+- The assessment model receives no raw provider key, raw customer credential,
+  or host path. It receives the full HexStrike MCP catalog and the harness-owned
+  report tool inside the isolated job sandbox. Treat all tool execution and any
+  submitted-code execution as untrusted activity requiring containment.
 - Credentials are resolved by a runner-side broker from an opaque profile name,
   mounted only for the approved stage, and never copied into prompts/logs/reports.
-- Findings are hypotheses until independently checked evidence validates them.
-- Automatic remediation produces a bounded patch in a temporary worktree. It
-  never merges, deploys, or modifies customer source without explicit approval.
+- The model records its validation conclusions in the report. PentrAI checks
+  evidence references and stores structured findings as detections. Additional
+  tool-output hashes do not independently establish reproduction.
+- Remediation is deferred. Any future patch application requires explicit
+  approval and isolated verification.
 
-## Beginner-first operating model
+## Customer workflow
 
-Customer-facing product copy must never expose implementation or evaluation
-language such as "local testing," "local preview," "bootstrap token," "worker,"
-"fixture," or "internal." Treat testing as validation of the product intended
-for deployment. Write precise, professional copy that states the capability,
-scope, coverage, and current finding state without implying that unavailable
-features are working. Keep development setup details in developer documentation,
-not in the customer interface.
+The requested configuration step collects the submission, a target description,
+a backend-configured AI provider, and one assessment mode. DeepSeek API is the
+first supported provider. Fast runs for 10 minutes with low reasoning effort,
+Medium for 30 minutes with high effort, and Full for 60 minutes with maximum
+effort. Each model request includes the total and remaining time. The signed
+lease and watchdog enforce the deadline. Queued jobs resolve the current provider
+endpoint and model at pickup while preserving selected scope, mode, and reserved
+rates. Local provider credentials stay on the host. The report records coverage,
+limitations, and cited same-run evidence. A timeout or cancellation preserves a
+labelled partial report from recorded progress and releases unused credits.
 
-The default customer flow is:
+Customer copy should explain scope, progress, findings, and coverage in plain
+language. Keep development mechanics in developer documentation.
 
-```text
-Sign in -> upload private source -> attest ownership -> Start secure scan
-        -> review findings, evidence, remediation, and reports
-```
+## Assessment lifecycle
 
-PentrAI chooses target classification, work budget, runner
-limits, scanner versions, report format, and recommended managed model. The
-customer does not configure command lines, containers, ports, templates, or
-security-tool flags.
+The first-release goal is authorized intake, configuration, assessment, and an
+evidence-backed report. The target product calls for agent-selected assessment
+work informed by the submitted material and target description. Fast, Medium,
+and Full are effort and duration settings. A fixed product-run checklist is
+outside the requested workflow. Repository tests verify PentrAI's own behavior.
 
-The upload flow has three outcomes:
+See [current pipelines](architecture.MD#product-pipelines) for the actual
+application routes and the separate standalone CLI. Do not infer readiness
+from the presence of modules or runner images.
 
-1. **Static-only ready:** assess supported source without executing it.
-2. **Managed sandbox ready:** for supported frameworks and lockfiles, generate a
-   reviewed, versioned sandbox recipe from a controlled template.
-3. **Needs a deployment recipe:** complete static assessment and request an
-   existing vetted Docker/Compose recipe through a plain-language prompt.
+## Executor components
 
-Customer-provided model/API keys are optional administrator-only settings. The
-default is a managed, recommended provider with explicit data-sharing policy.
-
-## Pipeline stages
-
-```text
-authorization + intake
-  -> source inventory + SBOM
-  -> deterministic static analysis (SCA/SAST/secrets/IaC/container)
-  -> target classification + typed plan
-  -> managed sandbox deployment when eligible
-  -> private recon + policy-limited validation
-  -> evidence-based finding lifecycle
-  -> bounded remediation patch + clean verification
-  -> Markdown, PDF, and DOCX reports
-```
-
-Pipeline implementation status:
-
-- Implemented: typed contracts, config, CLI/job model, authorization gate,
-  folder/ZIP/Git intake, Docker/Compose development sandbox, guaranteed teardown,
-  guinea-pig target, product blueprint, release assurance plan, and initial
-  agent harness.
-- Still stubbed: recon, SCA, SAST, synthesis, exploit/validation workflow,
-  reports, LLM provider client, analyst agent, operator agent, and the legacy
-  PentrAI pipeline client.
-- Do not describe the product as end-to-end complete until those stages and their
-  acceptance tests are implemented.
-
-## Agent harness
-
-`pentrai_pipeline/agents/hexstrike_mcp.py` is the native MCP connection for
-the job runner. `pentrai_pipeline/agents/hexstrike_loop.py` lets the model choose
-from the complete native catalog and requires a scope guard on every call.
-The existing `pentrai_pipeline/harness/` is legacy product scaffolding:
-
-- `contracts.py`: typed policy, target, request, decision, result, audit event,
-  and model-safe context contracts.
-- `policy.py`: small reviewed catalog and deterministic policy checks.
-- `agent_harness.py`: executes approved structured actions, applies budgets,
-  records audit events, bounds output, and redacts common secret patterns.
-- `transport.py`: private HTTP adapter to the runner-local PentrAI server.
-- `factory.py`: constructs a per-job harness from `Target`, `IngestResult`,
-  `DeployedTarget`, and `Settings`.
-
-Do not expand the four-tool legacy catalog as the product integration path.
-All native HexStrike tools are runner-side capabilities. Contain their effects
-with runner isolation, target-scoped egress, read-only mounts, quotas, grant
-checks, and audit logs rather than a small model-visible allowlist.
+The application job agent lives in `execution_manager/job_agent.py`.
+The MCP transport is in `pentrai_pipeline/agents/hexstrike_mcp.py`.
+The separate scaffold in `pentrai_pipeline/harness/` belongs to the
+standalone development path. Local development is the current verification
+target. Alibaba Cloud ACK is the first planned deployment, and AWS is deferred.
 
 ## Non-negotiable security release gates
 
@@ -275,9 +235,8 @@ D:\Apps\Git\cmd\git.exe diff --check
 D:\Apps\Git\cmd\git.exe show 90980973ba6a805d91df697176bbcd043ce6e67a:README.md
 ```
 
-The legacy local engine can be started with `python pentrai_server.py`, but do
-not expose it on a network or use it as the product API. It depends on optional
-external security tools listed in `requirements.txt` and the README.
+The HexStrike engine remains a private component. Its server, MCP bridge, and
+tool packaging locations are in the [provenance map](architecture.MD#hexstrike-provenance).
 
 ## Repository hygiene
 

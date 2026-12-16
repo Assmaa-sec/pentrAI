@@ -16,6 +16,7 @@ from control_plane.events import append_visible_event
 from control_plane.grants import ScanGrantClaims, issue_grant, recover_grant_token, verify_grant
 from control_plane.models import AuditEvent, RunnerLease, Scan, ScanGrant, ScanState, SourceArtifact
 from control_plane.organization_authorization import active_authorization
+from control_plane.source_review_modes import LOCAL_REVIEW_MINUTES
 from .job_agent import JobScope
 from .leases import create_lease
 
@@ -70,7 +71,7 @@ def prepare_runner_job(
     session: Session, organization_id: str, scan_id: str, signing_key: bytes,
     *, dynamic_scans_enabled: bool = False,
     now: datetime | None = None,
-    ttl: timedelta = timedelta(minutes=15),
+    ttl: timedelta | None = None,
 ) -> PreparedRunnerJob:
     """Stage a queue transition and matching grant/lease in one transaction.
 
@@ -79,14 +80,19 @@ def prepare_runner_job(
     idempotent cleanup for any failure after commit.
     """
     now = now or datetime.now(timezone.utc)
-    if now.tzinfo is None or not timedelta(0) < ttl <= timedelta(hours=1):
-        raise ValueError("invalid runner admission lifetime")
+    if now.tzinfo is None:
+        raise ValueError("invalid runner admission time")
     scan = session.scalar(select(Scan).where(
         Scan.id == scan_id, Scan.organization_id == organization_id,
     ).with_for_update())
     if (scan is None or scan.state is not ScanState.AUTHORIZED
             or scan.execution_backend not in {"hexstrike", "hexstrike_local"}):
         raise ValueError("authorized scan is required for runner admission")
+    if ttl is None:
+        ttl = timedelta(minutes=LOCAL_REVIEW_MINUTES[scan.profile]
+                        if scan.execution_backend == "hexstrike_local" else 15)
+    if not timedelta(0) < ttl <= timedelta(hours=1):
+        raise ValueError("invalid runner admission lifetime")
     if scan.dynamic_authorized != bool(scan.target_url):
         raise ValueError("scan target authorization changed")
     if scan.target_url and not dynamic_scans_enabled:

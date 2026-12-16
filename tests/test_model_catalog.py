@@ -9,6 +9,20 @@ from control_plane.model_catalog import model_options
 
 
 class ModelCatalogTests(unittest.TestCase):
+    def test_direct_deepseek_uses_the_current_model_and_adapter(self):
+        with patch.dict(os.environ, {"PENTRAI_LLM_BASE_URL": "https://api.deepseek.com/v1"}, clear=True):
+            option = model_options()["managed"]
+            self.assertEqual(("deepseek-flash", "DeepSeek Flash", "deepseek"),
+                             (option.provider_model, option.label, option.reasoning_adapter))
+            with patch.dict(os.environ, {"PENTRAI_LLM_MODEL": "deepseek-v4-pro"}):
+                self.assertEqual("deepseek-v4-pro", model_options()["managed"].provider_model)
+
+    def test_default_proxy_model_retains_its_existing_configuration(self):
+        with patch.dict(os.environ, {}, clear=True):
+            option = model_options()["managed"]
+            self.assertEqual("deepseek-chat", option.provider_model)
+            self.assertEqual("", option.reasoning_adapter)
+
     def test_multiple_model_options_and_public_fields(self):
         raw = json.dumps([{
             "id": "fast", "label": "Fast model", "provider_model": "provider-fast",

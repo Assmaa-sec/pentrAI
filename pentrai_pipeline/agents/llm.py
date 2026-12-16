@@ -132,6 +132,10 @@ class LLMClient:
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = "auto"
+            if self.settings.deepseek_reasoning_effort:
+                payload.pop("temperature")
+                payload["thinking"] = {"type": "enabled"}
+                payload["reasoning_effort"] = self.settings.deepseek_reasoning_effort
         if response_format:
             payload["response_format"] = response_format
         headers = {"Authorization": f"Bearer {self.settings.api_key}"} if self.settings.api_key else {}

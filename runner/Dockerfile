@@ -27,7 +27,6 @@ COPY pyproject.toml ./
 COPY control_plane ./control_plane
 COPY execution_manager ./execution_manager
 COPY pentrai_pipeline ./pentrai_pipeline
-COPY static_worker ./static_worker
 COPY pentrai_server.py pentrai_mcp.py ./
 
 RUN python -m pip install --no-cache-dir '.[runner]' \

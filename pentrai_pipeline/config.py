@@ -24,6 +24,7 @@ class LLMSettings:
     api_key: str = field(default_factory=lambda: os.getenv("PENTRAI_LLM_API_KEY", ""))
     model: str = field(default_factory=lambda: os.getenv("PENTRAI_LLM_MODEL", "deepseek-chat"))
     request_timeout_s: int = 300
+    deepseek_reasoning_effort: str | None = None
 
 
 @dataclass

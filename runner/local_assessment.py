@@ -54,44 +54,51 @@ async def main() -> None:
         raise ValueError("invalid local job header")
     scope = JobScope.from_dict(header["scope"])
     size = header["archive_bytes"]
-    if not scope.source_present or scope.target_url or type(size) is not int or not 0 < size <= 50 * 1024 * 1024:
-        raise ValueError("local Docker accepts source-only jobs")
+    if (not (scope.source_present or scope.target_url) or type(size) is not int
+            or not 0 <= size <= 50 * 1024 * 1024 or (scope.source_present and size == 0)):
+        raise ValueError("local Docker requires authorized source or website scope")
     scratch = Path("/job/tmp")
     archive = scratch / "source.zip"
-    with archive.open("xb") as output:
-        remaining = size
-        while remaining:
-            chunk = stream.read(min(remaining, 1024 * 1024))
-            if not chunk:
-                raise ValueError("local archive truncated")
-            output.write(chunk)
-            remaining -= len(chunk)
+    if size:
+        with archive.open("xb") as output:
+            remaining = size
+            while remaining:
+                chunk = stream.read(min(remaining, 1024 * 1024))
+                if not chunk:
+                    raise ValueError("local archive truncated")
+                output.write(chunk)
+                remaining -= len(chunk)
     status("archive")
-    try:
-        source, _ = stage_source(archive, scratch, scope.source_digest, size)
-    except Exception:
-        sys.stdout.buffer.write(b"PENTRAI_ERROR archive\n")
-        sys.stdout.buffer.flush()
-        raise
-    archive.unlink()
-    shutil.copyfile("/opt/pentrai/pentrai_mcp.py", scratch / "pentrai_mcp.py")
-    status("tools")
-    server = subprocess.Popen([sys.executable, "/opt/pentrai/pentrai_server.py"],
-                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    try:
-        result = await run_job(scope, StdioModel(), source_root=source, on_stage=status)
-        encoded = json.dumps(result, ensure_ascii=True).encode()
-        if len(encoded) > 1024 * 1024:
-            raise ValueError("local result exceeds size limit")
-        sys.stdout.buffer.write(b"PENTRAI_RESULT " + encoded + b"\n")
-        sys.stdout.buffer.flush()
-    finally:
-        server.terminate()
+    source = scratch / "source"
+    if scope.source_present:
         try:
-            server.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            server.kill()
-            server.wait(timeout=5)
+            source, _ = stage_source(archive, scratch, scope.source_digest, size)
+        except Exception:
+            sys.stdout.buffer.write(b"PENTRAI_ERROR archive\n")
+            sys.stdout.buffer.flush()
+            raise
+    archive.unlink(missing_ok=True)
+    bridge = scratch / "pentrai_mcp.py"
+    shutil.copyfile("/opt/pentrai/pentrai_mcp.py", bridge)
+    server = subprocess.Popen(
+        [sys.executable, "/opt/pentrai/pentrai_server.py"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    try:
+        result = await run_job(scope, StdioModel(), source_root=source, bridge_path=bridge, on_stage=status)
+    finally:
+        if server.poll() is None:
+            server.terminate()
+            try:
+                server.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                server.kill()
+                server.wait(timeout=5)
+    encoded = json.dumps(result, ensure_ascii=True).encode()
+    if len(encoded) > 1024 * 1024:
+        raise ValueError("local result exceeds size limit")
+    sys.stdout.buffer.write(b"PENTRAI_RESULT " + encoded + b"\n")
+    sys.stdout.buffer.flush()
 
 
 if __name__ == "__main__":

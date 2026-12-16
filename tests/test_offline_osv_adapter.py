@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import unittest
 import uuid
 import zipfile
@@ -13,7 +12,7 @@ DB_SHA256 = "8df9bbfa70f951082f9e00b8871a6ca628c4a8c58f3128594050033636429f50"
 
 class OfflineOSVAdapterTests(unittest.TestCase):
     def test_refuses_unverified_binary(self):
-        from static_worker.osv import OfflineOSVScanner
+        from pentrai_pipeline.dependencies.osv import OfflineOSVScanner
 
         binary = Path(".tmp") / f"fake-osv-{uuid.uuid4().hex}.exe"
         binary.write_bytes(b"untrusted")
@@ -28,8 +27,10 @@ class OfflineOSVAdapterTests(unittest.TestCase):
         "pinned offline OSV fixture assets are not installed",
     )
     def test_guinea_pig_positive_corpus_offline(self):
-        from static_worker.osv import OfflineOSVScanner
-        from static_worker.worker import StaticJob, run_static_job
+        from pentrai_pipeline.dependencies.osv import OfflineOSVScanner
+        from pentrai_pipeline.dependencies.sbom import build_sbom
+        from pentrai_pipeline.dependencies.sca import normalize_osv_results
+        from pentrai_pipeline.source_intake import IntakeLimits, extract_archive, inspect_archive
 
         workspace = Path(".tmp") / f"osv-job-{uuid.uuid4().hex}"
         workspace.mkdir(parents=True)
@@ -41,10 +42,18 @@ class OfflineOSVAdapterTests(unittest.TestCase):
             Path(".tmp/osv-scanner.exe"), SCANNER_SHA256,
             Path(".tmp/osvdb"), DB_SHA256, workspace,
         )
-        result = run_static_job(StaticJob(archive, workspace, True, "owned guinea-pig fixture"), scanner)
-        self.assertGreaterEqual(len(result.findings), 4)
-        self.assertTrue(all(finding.state == "detected" for finding in result.findings))
-        self.assertTrue(all(finding.database_version == f"sha256:{DB_SHA256}" for finding in result.findings))
+        limits = IntakeLimits()
+        inventory = inspect_archive(archive, limits)
+        source = extract_archive(archive, workspace, limits)
+        sbom = build_sbom(source, inventory)
+        findings = normalize_osv_results(
+            scanner.scan(sbom), sbom,
+            scanner_version=scanner.scanner_version,
+            database_version=scanner.database_version,
+        )
+        self.assertGreaterEqual(len(findings), 4)
+        self.assertTrue(all(finding.state == "detected" for finding in findings))
+        self.assertTrue(all(finding.database_version == f"sha256:{DB_SHA256}" for finding in findings))
         (workspace / "source" / "requirements.txt").unlink()
         (workspace / "source").rmdir()
         (workspace / "osv-scanner.json").unlink()

@@ -1,19 +1,73 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react'
-import { api, followEvents, scanPath, uploadZip, type Finding, type Project, type Report, type Scan, type ScanEvent, type ScanSummary } from './api'
+import { lazy, Suspense, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
+import { api, fetchAssessmentCapabilities, followEvents, requestResourceId, scanPath, uploadZip, type AssessmentCapabilities, type Finding, type Project, type Report, type Scan, type ScanEvent, type ScanSummary } from './api'
 import type { LiveStatus } from './api'
 import AssessmentProgress, { activityTime } from './AssessmentProgress'
 import { assessmentLabel } from './progressModel'
+import SourcePicker, { emptySourceDraft, hasSource, sourceDraftError, sourceZip, type SourceDraft } from './SourcePicker'
+import { IssuesWorkspace } from './IssuesWorkspace'
 
 type Connection = { organizationId: string; scanId: string; token: string }
-type WorkspaceView = 'overview' | 'projects' | 'assessments' | 'findings' | 'administration'
+type WorkspaceView = 'overview' | 'projects' | 'assessments' | 'findings' | 'administration' | 'support'
+const SupportWorkspace = lazy(() => import('./PlatformAdmin').then(module => ({ default: module.SupportWorkspace })))
 type Member = { id: string; user_id: string; identity: string; role: string }
 type AuditEntry = { id: string; action: string; created_at: string }
 type AssessmentAuthorization = { active: boolean; id?: string; scope_statement?: string; source_allowed?: boolean; url_allowed?: boolean; expires_at?: string; terms_version?: string }
 type CreditBalance = { available: number; reserved: number; spent: number }
-type ModelOption = { id: string; label: string; prompt_credit_rate: number; completion_credit_rate: number }
+type AssessmentProfile = 'quick' | 'standard' | 'deep'
+type ModelOption = {
+  id: string
+  label: string
+  prompt_credit_rate: number
+  completion_credit_rate: number
+  review_minutes?: Record<AssessmentProfile, number>
+  review_effort?: Record<AssessmentProfile, string> | null
+}
 type WorkspaceSummary = { projects: number; assessments: number; completed: number; findings: number }
 type OrganizationScan = ScanSummary & { project_id: string; project_name: string }
 type OrganizationFinding = Pick<Finding, 'id' | 'state' | 'source' | 'dependency' | 'advisory_id' | 'source_manifest' | 'title' | 'severity'> & { scan_id: string; project_id: string; project_name: string; created_at: string }
+
+const assessmentProfiles = [
+  ['quick', 'Quick', 'Focused review'],
+  ['standard', 'Standard', 'Broader review'],
+  ['deep', 'Deep', 'Highest analysis budget'],
+] as const
+const localReviewProfiles = [
+  ['quick', 'Fast'],
+  ['standard', 'Medium'],
+  ['deep', 'Full'],
+] as const
+
+const findingSourceOptions = [
+  ['all', 'All sources'],
+  ['source_review', 'Source review'],
+  ['sca', 'Dependencies'],
+  ['sast', 'Code checks'],
+  ['hexstrike', 'HexStrike'],
+] as const
+
+function findingComponent(finding: Pick<Finding, 'source' | 'dependency'>) {
+  if (finding.dependency) return finding.dependency
+  if (finding.source === 'source_review') return 'Submitted source'
+  return finding.source === 'hexstrike' ? 'Application' : 'Python source'
+}
+
+function findingSourceLabel(source: string) {
+  if (source === 'sca') return 'Dependency'
+  if (source === 'sast') return 'Code check'
+  return findingSourceOptions.find(([value]) => value === source)?.[1] || 'Source analysis'
+}
+
+function emptySourceForm(): { mode: SourceDraft['mode']; drafts: Record<SourceDraft['mode'], SourceDraft> } {
+  return {
+    mode: 'archive',
+    drafts: {
+      archive: emptySourceDraft('archive'),
+      files: emptySourceDraft('files'),
+      folder: emptySourceDraft('folder'),
+      text: emptySourceDraft('text'),
+    },
+  }
+}
 
 const priorEventLabels: Record<string, string> = {
   'Static scan authorized': 'Assessment accepted',
@@ -39,24 +93,23 @@ export default function App() {
   const [auditEntries, setAuditEntries] = useState<AuditEntry[]>([])
   const [removeMemberId, setRemoveMemberId] = useState('')
   const [token, setToken] = useState('')
-  const [sourceFile, setSourceFile] = useState<File | null>(null)
+  const [sourceForm, setSourceForm] = useState(emptySourceForm)
   const [targetUrl, setTargetUrl] = useState('')
-  const [webScansAvailable, setWebScansAvailable] = useState(false)
-  const [sourceScansAvailable, setSourceScansAvailable] = useState(false)
-  const [sourceMode, setSourceMode] = useState('hexstrike')
+  const [capabilities, setCapabilities] = useState<AssessmentCapabilities | 'checking' | 'unreachable'>('checking')
   const [assessmentAuthorization, setAssessmentAuthorization] = useState<AssessmentAuthorization>({ active: false })
   const [creditBalance, setCreditBalance] = useState<CreditBalance | null>(null)
-  const [modelOptions, setModelOptions] = useState<ModelOption[]>([])
+  const [loadedModels, setLoadedModels] = useState<ModelOption[] | null>(null)
   const [modelId, setModelId] = useState('managed')
   const [authorizationScope, setAuthorizationScope] = useState('')
   const [authorizationSource, setAuthorizationSource] = useState(true)
   const [authorizationUrl, setAuthorizationUrl] = useState(false)
   const [authorizationDays, setAuthorizationDays] = useState(30)
   const [authorizationTermsAccepted, setAuthorizationTermsAccepted] = useState(false)
-  const [webProof, setWebProof] = useState<{ id: string; token: string; verification_url: string; targetUrl: string; projectId: string; organizationId: string; verified: boolean } | null>(null)
-  const [assessmentProfile, setAssessmentProfile] = useState<'quick' | 'standard' | 'deep'>('standard')
+  const minimumAuthorizationScopeLength = 20
+  const authorizationScopeTooShort = authorizationScope.trim().length < minimumAuthorizationScopeLength
+  const [webProof, setWebProof] = useState<{ id: string; token: string; record_type: 'TXT'; dns_name: string; dns_value: string; targetUrl: string; projectId: string; organizationId: string; verified: boolean } | null>(null)
+  const [assessmentProfile, setAssessmentProfile] = useState<AssessmentProfile>('standard')
   const [scopeNote, setScopeNote] = useState('')
-  const [authorized, setAuthorized] = useState(false)
   const [recentScans, setRecentScans] = useState<ScanSummary[]>([])
   const [organizationScans, setOrganizationScans] = useState<OrganizationScan[]>([])
   const [organizationFindings, setOrganizationFindings] = useState<OrganizationFinding[]>([])
@@ -72,6 +125,7 @@ export default function App() {
   const [refreshingAssessment, setRefreshingAssessment] = useState(false)
   const refreshAssessment = useRef<() => Promise<void>>(async () => undefined)
   const [error, setError] = useState('')
+  const [submissionError, setSubmissionError] = useState('')
   const [question, setQuestion] = useState('')
   const [answer, setAnswer] = useState('')
   const [busy, setBusy] = useState(false)
@@ -87,7 +141,36 @@ export default function App() {
   const cancelRequest = useRef<{ scanId: string; key: string } | null>(null)
   const localSessionRequested = useRef(false)
   const assessmentRequest = useRef(0)
-  const webTargetReady = !targetUrl.trim() || !!(webProof?.verified && webProof.targetUrl === targetUrl.trim() && webProof.projectId === projectId && webProof.organizationId === organizationId.trim())
+  const website = sourceForm.mode === 'archive' ? targetUrl.trim() : ''
+  const sourceScansAvailable = typeof capabilities === 'object' && capabilities.source_scans_available
+  const webScansAvailable = typeof capabilities === 'object' && capabilities.web_scans_available
+  const modelOptions = loadedModels ?? []
+  const selectedModel = modelOptions.find(option => option.id === modelId)
+  const reviewMinutes = selectedModel?.review_minutes
+  const reviewProfiles = reviewMinutes ? localReviewProfiles.map(([value, title]) => {
+    const effort = selectedModel?.review_effort?.[value]
+    return [value, title, `Up to ${reviewMinutes[value]} min · ${effort ? `${effort} model effort` : 'provider default effort'}`] as const
+  }) : assessmentProfiles
+  const matchingWebProof = webProof?.targetUrl === website && webProof.projectId === projectId
+    && webProof.organizationId === organizationId.trim() ? webProof : null
+  const webTargetReady = !website || Boolean(webScansAvailable && matchingWebProof?.verified)
+  const sourceDraft = sourceForm.drafts[sourceForm.mode]
+  const sourceSelected = hasSource(sourceDraft)
+  const sourceError = useMemo(() => sourceDraftError(sourceDraft), [sourceDraft])
+  const authorizationNotice = !assessmentAuthorization.active
+    ? 'An organization owner must approve assessment scope in Administration.'
+    : sourceSelected && !assessmentAuthorization.source_allowed
+      ? 'Your organization’s approval does not cover source uploads.'
+      : website && !assessmentAuthorization.url_allowed
+        ? 'Your organization’s approval does not cover website assessments.' : ''
+  const canStartAssessment = !busy && sourceScansAvailable && !sourceError && !authorizationNotice
+    && Boolean(selectedModel) && Boolean(sourceSelected || website) && webTargetReady
+    && Boolean(organizationId.trim() && projectId.trim() && token.trim() && scopeNote.trim())
+  const availabilityNotice = capabilities === 'checking'
+    ? 'Checking assessment service availability…'
+    : capabilities === 'unreachable'
+      ? 'Assessment availability could not be checked. Check your connection. This form updates automatically.'
+      : !sourceScansAvailable ? 'New assessments are temporarily unavailable. Contact your workspace administrator if this continues.' : ''
 
   function disconnectWorkspace() {
     assessmentRequest.current++
@@ -108,30 +191,27 @@ export default function App() {
     setAuditEntries([])
     setView('overview')
     setShowCreate(false)
+    setSourceForm(emptySourceForm())
+    setTargetUrl('')
+    setScopeNote('')
     setWebProof(null)
     setAssessmentAuthorization({ active: false })
     setCreditBalance(null)
+    setLoadedModels(null)
+    setSubmissionError('')
   }
 
   useEffect(() => {
     const controller = new AbortController()
-    const refresh = () => void fetch('/v1/capabilities', { cache: 'no-store',
-      signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]) })
-      .then(response => response.ok ? response.json() as Promise<{ source_scans_available: boolean; web_scans_available: boolean; source_mode: string }> : null)
-      .then(value => {
-        if (controller.signal.aborted) return
-        setWebScansAvailable(value?.web_scans_available === true)
-        setSourceScansAvailable(value?.source_scans_available === true)
-        setSourceMode(value?.source_mode || 'hexstrike')
-      })
-      .catch(() => {
-        if (controller.signal.aborted) return
-        setWebScansAvailable(false)
-        setSourceScansAvailable(false)
-      })
-    refresh()
-    const timer = setInterval(refresh, 15000)
-    return () => { controller.abort(); clearInterval(timer) }
+    let timer: ReturnType<typeof setTimeout> | undefined
+    async function refresh() {
+      const value = await fetchAssessmentCapabilities(controller.signal)
+      if (controller.signal.aborted) return
+      setCapabilities(value ?? 'unreachable')
+      timer = setTimeout(() => void refresh(), 15000)
+    }
+    void refresh()
+    return () => { controller.abort(); clearTimeout(timer) }
   }, [])
 
   useEffect(() => {
@@ -259,7 +339,8 @@ export default function App() {
       const access = await api<{ role: string; user_id: string }>(`/v1/organizations/${encodeURIComponent(org)}/access`, bearer)
       const authority = await api<AssessmentAuthorization>(`/v1/organizations/${encodeURIComponent(org)}/assessment-authorization`, bearer)
       const credits = await api<CreditBalance>(`/v1/organizations/${encodeURIComponent(org)}/credits`, bearer)
-      const models = await api<ModelOption[]>(`/v1/organizations/${encodeURIComponent(org)}/models`, bearer)
+      const modelResponse = await api<ModelOption[]>(`/v1/organizations/${encodeURIComponent(org)}/models`, bearer).catch(() => null)
+      const models = Array.isArray(modelResponse) ? modelResponse : null
       await refreshOrganizationData(org, bearer)
       setOrganizationId(org)
       setToken(bearer)
@@ -267,8 +348,8 @@ export default function App() {
       setAccessUserId(access.user_id)
       setAssessmentAuthorization(authority)
       setCreditBalance(credits)
-      setModelOptions(models)
-      setModelId(current => models.some(option => option.id === current) ? current : models[0]?.id || '')
+      setLoadedModels(models)
+      setModelId(current => models?.some(option => option.id === current) ? current : models?.[0]?.id ?? '')
       if (authority.scope_statement) setAuthorizationScope(authority.scope_statement)
       if (authority.active) {
         setAuthorizationSource(authority.source_allowed === true)
@@ -385,70 +466,75 @@ export default function App() {
 
   async function startScan(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if ((!sourceFile && !targetUrl.trim()) || !webTargetReady) return
+    if (!canStartAssessment) return
     setBusy(true)
     setError('')
+    setSubmissionError('')
+    let acceptedScanId: string | undefined
     try {
-      if (sourceFile && (!sourceFile.name.toLowerCase().endsWith('.zip') || sourceFile.size < 1 || sourceFile.size > 50 * 1024 * 1024)) {
-        throw new Error('Select a ZIP archive no larger than 50 MB')
-      }
       const org = encodeURIComponent(organizationId.trim())
       const project = encodeURIComponent(projectId.trim())
       const bearer = token.trim()
       let artifactId: string | undefined
+      const sourceFile = sourceSelected ? await sourceZip(sourceDraft) : null
       if (sourceFile) {
-        const upload = await api<{ id: string }>(`/v1/organizations/${org}/projects/${project}/uploads`, bearer, {
+        const uploadId = await requestResourceId(`/v1/organizations/${org}/projects/${project}/uploads`, bearer, {
           method: 'POST', headers: { 'Idempotency-Key': crypto.randomUUID() },
           body: JSON.stringify({ content_type: 'application/zip', declared_bytes: sourceFile.size }),
-        })
-        await uploadZip(`/v1/organizations/${org}/uploads/${encodeURIComponent(upload.id)}`, bearer, sourceFile)
+        }, 'PentrAI could not confirm the source upload request.')
+        const uploadPath = `/v1/organizations/${org}/uploads/${encodeURIComponent(uploadId)}`
+        await uploadZip(uploadPath, bearer, sourceFile)
         const digest = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', await sourceFile.arrayBuffer())))
           .map(byte => byte.toString(16).padStart(2, '0')).join('')
-        const artifact = await api<{ id: string }>(`/v1/organizations/${org}/uploads/${encodeURIComponent(upload.id)}/finalize`, bearer, {
+        artifactId = await requestResourceId(`${uploadPath}/finalize`, bearer, {
           method: 'POST', body: JSON.stringify({ sha256: digest }),
-        })
-        artifactId = artifact.id
+        }, 'PentrAI could not confirm the uploaded source.')
       }
-      const created = await api<{ id: string }>(`/v1/organizations/${org}/projects/${project}/scans`, bearer, {
+      acceptedScanId = await requestResourceId(`/v1/organizations/${org}/projects/${project}/scans`, bearer, {
         method: 'POST', headers: { 'Idempotency-Key': crypto.randomUUID() },
-        body: JSON.stringify({ source_artifact_id: artifactId, target_url: targetUrl.trim() || null,
-          web_target_proof_id: targetUrl.trim() ? webProof?.id : null,
-          scope_note: scopeNote.trim(), profile: assessmentProfile, model_id: modelId,
-          authorized: sourceMode === 'local_static' ? authorized : false }),
-      })
-      await openScan(created.id)
-      await refreshScans()
-      setCreditBalance(await api<CreditBalance>(`/v1/organizations/${org}/credits`, bearer))
-      setSourceFile(null)
+        body: JSON.stringify({ source_artifact_id: artifactId, target_url: website || null,
+          web_target_proof_id: website ? matchingWebProof?.id : null,
+          scope_note: scopeNote.trim(), profile: assessmentProfile, model_id: modelId }),
+      }, 'The assessment ID could not be confirmed. Check All assessments before trying again.')
+      setSourceForm(emptySourceForm())
       setTargetUrl('')
       setWebProof(null)
-      setAuthorized(false)
-    } catch (cause) { setError(cause instanceof Error ? cause.message : 'Scan creation failed') }
+      await openScan(acceptedScanId)
+      await refreshScans()
+      setCreditBalance(await api<CreditBalance>(`/v1/organizations/${org}/credits`, bearer))
+    } catch (cause) {
+      if (acceptedScanId) {
+        setShowCreate(false)
+        setError(`Assessment #${acceptedScanId.slice(0, 8)} was accepted. Refresh All assessments to see its status.`)
+      } else {
+        setSubmissionError(cause instanceof Error ? cause.message : 'The assessment could not be submitted. Please try again.')
+      }
+    }
     finally { setBusy(false) }
   }
 
   async function startWebProof() {
-    if (!targetUrl.trim() || !projectId) return
+    if (!website || !projectId) return
     setBusy(true)
     setError('')
     try {
       const org = organizationId.trim()
-      const proof = await api<{ id: string; token: string; verification_url: string }>(
+      const proof = await api<{ id: string; token: string; record_type: 'TXT'; dns_name: string; dns_value: string }>(
         `/v1/organizations/${encodeURIComponent(org)}/projects/${encodeURIComponent(projectId)}/web-target-proofs`,
-        token.trim(), { method: 'POST', body: JSON.stringify({ target_url: targetUrl.trim() }) })
-      setWebProof({ ...proof, targetUrl: targetUrl.trim(), projectId, organizationId: org, verified: false })
+        token.trim(), { method: 'POST', body: JSON.stringify({ target_url: website }) })
+      setWebProof({ ...proof, targetUrl: website, projectId, organizationId: org, verified: false })
     } catch (cause) { setError(cause instanceof Error ? cause.message : 'Could not create site verification') }
     finally { setBusy(false) }
   }
 
   async function verifyWebProof() {
-    if (!webProof || webProof.targetUrl !== targetUrl.trim() || webProof.projectId !== projectId || webProof.organizationId !== organizationId.trim()) return
+    if (!matchingWebProof) return
     setBusy(true)
     setError('')
     try {
-      await api(`/v1/organizations/${encodeURIComponent(organizationId.trim())}/projects/${encodeURIComponent(projectId)}/web-target-proofs/${encodeURIComponent(webProof.id)}/verify`,
+      await api(`/v1/organizations/${encodeURIComponent(organizationId.trim())}/projects/${encodeURIComponent(projectId)}/web-target-proofs/${encodeURIComponent(matchingWebProof.id)}/verify`,
         token.trim(), { method: 'POST' })
-      setWebProof({ ...webProof, verified: true })
+      setWebProof({ ...matchingWebProof, verified: true })
     } catch (cause) { setError(cause instanceof Error ? cause.message : 'Site verification failed') }
     finally { setBusy(false) }
   }
@@ -552,8 +638,8 @@ export default function App() {
   const isConnected = Boolean(accessRole)
   const canAssess = accessRole === 'owner' || accessRole === 'security_engineer'
   const statusLabel = scan ? assessmentLabel(scan.state) : ''
-  const viewLabel = { overview: 'Overview', projects: 'Projects', assessments: 'Assessments', findings: 'Findings', administration: 'Administration' }[view]
-  const viewDescription = { overview: 'Your security work across every project.', projects: 'Select a project or create a new one.', assessments: 'Track assessments and open their results.', findings: 'Review detected issues across your projects.', administration: 'Manage access to this organization.' }[view]
+  const viewLabel = { overview: 'Overview', projects: 'Projects', assessments: 'Assessments', findings: 'Findings', administration: 'Administration', support: 'Support' }[view]
+  const viewDescription = { overview: 'Your security work across every project.', projects: 'Select a project or create a new one.', assessments: 'Track assessments and open their results.', findings: 'Review detected issues across your projects.', administration: 'Manage access to this organization.', support: 'Contact PentrAI support and review replies for this workspace.' }[view]
 
   if (!isConnected) return <div className="sign-in-shell"><div className="sign-in-brand"><span className="brand-mark">P<span>.</span></span><strong>PentrAI</strong></div><main className="sign-in-card"><p className="eyebrow">SECURITY WORKSPACE</p><h1>{sessionChecking ? 'Opening your workspace' : 'Connect to your workspace'}</h1><p>{sessionChecking ? 'Checking your access...' : 'Enter your organization credentials to see projects, assessments, findings, and reports.'}</p>{!sessionChecking && <form onSubmit={e => { e.preventDefault(); void refreshProjects() }}><label>Organization ID<input value={organizationId} onChange={e => setOrganizationId(e.target.value)} autoComplete="off" required /></label><label>Access token<input type="password" value={token} onChange={e => setToken(e.target.value)} autoComplete="off" required /></label><button className="primary-button" disabled={busy || !organizationId.trim() || !token.trim()} type="submit">Connect workspace</button></form>}{error && <div className="error" role="alert">{error}</div>}</main></div>
 
@@ -568,15 +654,17 @@ export default function App() {
         <button className={view === 'assessments' ? 'nav-active' : ''} aria-current={view === 'assessments' ? 'page' : undefined} type="button" onClick={() => setView('assessments')}><span className="nav-index">03</span>Assessments</button>
         <button className={view === 'findings' ? 'nav-active' : ''} aria-current={view === 'findings' ? 'page' : undefined} type="button" onClick={() => setView('findings')}><span className="nav-index">04</span>Findings</button>
         {accessRole === 'owner' && <button className={view === 'administration' ? 'nav-active' : ''} aria-current={view === 'administration' ? 'page' : undefined} type="button" onClick={() => { setView('administration'); void refreshMembers() }}><span className="nav-index">05</span>Administration</button>}
+        <button className={view === 'support' ? 'nav-active' : ''} aria-current={view === 'support' ? 'page' : undefined} type="button" onClick={() => setView('support')}>Support</button>
       </nav>
       <div className="sidebar-foot"><span className="sidebar-foot-mark" aria-hidden="true">↗</span><strong>Assessment workspace</strong><small>Authorized security review</small></div>
     </aside>
     <div className="workspace">
-      <header className="topbar"><span className="topbar-path">PentrAI <b>/</b> Workspace <b>/</b> <strong>{viewLabel}</strong></span><button className="access-trigger" type="button" aria-expanded={accessOpen} onClick={() => setAccessOpen(value => !value)}><i className="connected" />{accessRole === 'owner' ? 'Owner' : accessRole === 'security_engineer' ? 'Security engineer' : 'Developer'} workspace <span aria-hidden="true">⌄</span></button></header>
+      <header className="topbar"><span className="topbar-path">PentrAI <b>/</b> Workspace <b>/</b> <strong>{viewLabel}</strong></span><button className="access-trigger" type="button" disabled={busy} aria-expanded={accessOpen} onClick={() => setAccessOpen(value => !value)}><i className="connected" />{accessRole === 'owner' ? 'Owner' : accessRole === 'security_engineer' ? 'Security engineer' : 'Developer'} workspace <span aria-hidden="true">⌄</span></button></header>
       <main className="main" id="main-content">
-        <section className="page-heading"><div><p className="eyebrow">SECURITY / {viewLabel.toUpperCase()}</p><h1>{view === 'overview' ? 'Your security workspace' : viewLabel}</h1><p>{viewDescription}</p></div>{view !== 'administration' && canAssess && <button className="primary-button" type="button" onClick={() => { if (!projects.length) { setView('projects'); return } setView('assessments'); setShowCreate(true) }}><span className="button-plus" aria-hidden="true">+</span> New assessment</button>}</section>
+        <section className="page-heading"><div><p className="eyebrow">SECURITY / {viewLabel.toUpperCase()}</p><h1>{view === 'overview' ? 'Your security workspace' : viewLabel}</h1><p>{viewDescription}</p></div>{view !== 'administration' && view !== 'support' && canAssess && <button className="primary-button" type="button" onClick={() => { if (!projects.length) { setView('projects'); return } setView('assessments'); setShowCreate(true) }}><span className="button-plus" aria-hidden="true">+</span> New assessment</button>}</section>
+        {view === 'support' && <Suspense fallback={<p role="status">Loading Support…</p>}><SupportWorkspace key={organizationId} organizationId={organizationId} token={token} /></Suspense>}
 
-        {accessOpen && <section className="access-card"><div><span className="section-icon">◇</span><h2>Switch workspace</h2><p>Use another organization's access details to switch workspaces.</p></div><form className="access-fields" onSubmit={e => { e.preventDefault(); void refreshProjects() }}><label>Organization ID<input value={organizationId} onChange={e => { disconnectWorkspace(); setOrganizationId(e.target.value) }} autoComplete="off" placeholder="Organization ID" /></label><label>Access token<input type="password" value={token} onChange={e => { disconnectWorkspace(); setToken(e.target.value) }} autoComplete="off" placeholder="Access token" /></label><button className="primary-button" disabled={busy || !organizationId.trim() || !token.trim()} type="submit">Connect <span aria-hidden="true">→</span></button></form></section>}
+        {accessOpen && <section className="access-card"><div><span className="section-icon">◇</span><h2>Switch workspace</h2><p>Use another organization's access details to switch workspaces.</p></div><form className="access-fields" onSubmit={e => { e.preventDefault(); void refreshProjects() }}><label>Organization ID<input value={organizationId} disabled={busy} onChange={e => { disconnectWorkspace(); setOrganizationId(e.target.value) }} autoComplete="off" placeholder="Organization ID" /></label><label>Access token<input type="password" value={token} disabled={busy} onChange={e => { disconnectWorkspace(); setToken(e.target.value) }} autoComplete="off" placeholder="Access token" /></label><button className="primary-button" disabled={busy || !organizationId.trim() || !token.trim()} type="submit">Connect <span aria-hidden="true">→</span></button></form></section>}
         {error && <div className="error" role="alert"><strong>Action needed</strong><span>{error}</span><button type="button" onClick={() => setError('')} aria-label="Dismiss error">×</button></div>}
 
         {view === 'overview' && workspaceSummary && <section className="overview-grid" aria-label="Workspace overview">
@@ -597,9 +685,16 @@ export default function App() {
           {assessmentAuthorization.active && <div className="authorization-active"><span className="status-pill status-completed"><i />Active authorization</span><strong>Approved through {new Date(assessmentAuthorization.expires_at || '').toLocaleDateString()}</strong><p>{assessmentAuthorization.scope_statement}</p></div>}
           {creditBalance && <div className="credit-summary" aria-label="Assessment credits"><div><span>AVAILABLE CREDITS</span><strong>{creditBalance.available.toLocaleString()}</strong></div><div><span>RESERVED</span><strong>{creditBalance.reserved.toLocaleString()}</strong></div><div><span>USED</span><strong>{creditBalance.spent.toLocaleString()}</strong></div></div>}
           <form className="authorization-form" onSubmit={saveAssessmentAuthorization}>
-            <div className="authorization-fields"><label>Authorized scope<textarea value={authorizationScope} minLength={20} maxLength={2000} required onChange={e => setAuthorizationScope(e.target.value)} placeholder="Describe the applications and websites your organization may assess" /></label><p>Include the applications, domains, and limits covered by your permission.</p></div>
+            <div className="authorization-fields">
+              <label>Authorized scope<textarea value={authorizationScope} minLength={minimumAuthorizationScopeLength} maxLength={2000} required onChange={e => setAuthorizationScope(e.target.value)} placeholder="Describe the applications and websites your organization may assess" aria-describedby="authorization-scope-help" aria-invalid={authorizationScope.length > 0 && authorizationScopeTooShort} /></label>
+              <p id="authorization-scope-help" aria-live="polite">
+                {authorizationScope.length > 0 && authorizationScopeTooShort
+                  ? `Enter at least ${minimumAuthorizationScopeLength} characters after trimming spaces at the start and end.`
+                  : `Use at least ${minimumAuthorizationScopeLength} characters to describe the applications, domains, and limits covered by your permission.`}
+              </p>
+            </div>
             <div className="authorization-options"><div><p className="eyebrow">PERMITTED ASSESSMENTS</p><label className="attestation"><input type="checkbox" checked={authorizationSource} onChange={e => setAuthorizationSource(e.target.checked)} /><span>Source code</span></label><label className="attestation"><input type="checkbox" checked={authorizationUrl} onChange={e => setAuthorizationUrl(e.target.checked)} /><span>Verified websites</span></label></div><label>Approval duration <span className="field-hint">days, up to 365</span><input type="number" min={1} max={365} value={authorizationDays} onChange={e => setAuthorizationDays(Number(e.target.value))} /></label></div>
-            <div className="authorization-footer"><label className="attestation"><input type="checkbox" checked={authorizationTermsAccepted} onChange={e => setAuthorizationTermsAccepted(e.target.checked)} required /><span>I can bind this organization, and it owns or has written permission to assess the targets within this scope. Website control must be verified; disruptive tests require separate approval.</span></label><button className="primary-button" type="submit" disabled={busy || !authorizationTermsAccepted || authorizationScope.trim().length < 20 || (!authorizationSource && !authorizationUrl)}>Save authorization</button></div>
+            <div className="authorization-footer"><label className="attestation"><input type="checkbox" checked={authorizationTermsAccepted} onChange={e => setAuthorizationTermsAccepted(e.target.checked)} required /><span>I can bind this organization, and it owns or has written permission to assess the targets within this scope. Website control must be verified; disruptive tests require separate approval.</span></label><button className="primary-button" type="submit" disabled={busy || !authorizationTermsAccepted || authorizationScopeTooShort || (!authorizationSource && !authorizationUrl)}>Save authorization</button></div>
           </form>
           {assessmentAuthorization.active && <button className="text-button danger" type="button" disabled={busy} onClick={() => void revokeAssessmentAuthorization()}>Revoke authorization and cancel pending assessments</button>}
         </section>}
@@ -608,49 +703,68 @@ export default function App() {
 
         {view === 'administration' && accessRole === 'owner' && <section className="audit-card" aria-label="Recent organization activity"><div className="section-title-row"><div><p className="eyebrow">AUDIT TRAIL</p><h2>Recent activity</h2></div></div><div className="audit-list">{auditEntries.length ? auditEntries.map(entry => <div key={entry.id}><strong>{({ 'member.role_change': 'Member role changed', 'member.remove': 'Member removed', 'project.create': 'Project created' } as Record<string, string>)[entry.action] || entry.action.replaceAll('.', ' ')}</strong><time>{new Date(entry.created_at).toLocaleString()}</time></div>) : <p className="empty">No recent activity.</p>}</div></section>}
 
-        {view === 'assessments' && scan && <section className="summary-card" id="assessment"><div className="summary-top"><div><p className="eyebrow">CURRENT ASSESSMENT</p><h2>{scan.target_url ? 'Website assessment' : 'Source review'} <span>#{scan.id.slice(0, 8)}</span></h2><p>{projects.find(item => item.id === scan.project_id)?.name || 'Project assessment'}</p></div><span className={`status-pill status-${scan.state}`}><i />{statusLabel}</span></div><div className="summary-stats"><div><small>DETECTED ISSUES</small><strong>{scan.state === 'completed' || findings.length > 0 ? findings.length : '—'}</strong><span>Require review and validation</span></div><div><small>ANALYSIS</small><strong>{scan.target_url ? 'Website and source scope' : 'Source assessment'}</strong><span>See report for coverage and limitations</span></div><div><small>REPORT</small><strong>{report ? 'Ready' : ['failed', 'cancelled'].includes(scan.state) ? 'Not available' : 'In preparation'}</strong><span>{report ? 'Available in three formats' : 'Available when analysis finishes'}</span></div></div><div className="summary-bottom"><p><strong>Declared scope:</strong> {scan.scope_note || 'Recorded with this assessment'}</p>{scan.target_url && <p><strong>Website:</strong> {scan.target_url}</p>}{scan.reserved_credits > 0 && <p><strong>AI model:</strong> {modelOptions.find(option => option.id === scan.model_id)?.label || scan.model_id} · {scan.charged_credits.toLocaleString()} credits used from {scan.reserved_credits.toLocaleString()} reserved</p>}{canAssess && (scan.state === 'authorized' || scan.state === 'queued') && <button className="text-button danger" disabled={busy} type="button" onClick={() => void cancelScan()}>Cancel assessment</button>}{canAssess && (scan.state === 'failed' || scan.state === 'cancelled') && <button className="text-button" disabled={busy} type="button" onClick={() => void retryScan()}>Retry assessment →</button>}</div></section>}
+        {view === 'assessments' && scan && <section className="summary-card" id="assessment"><div className="summary-top"><div><p className="eyebrow">CURRENT ASSESSMENT</p><h2>{scan.target_url ? 'Website assessment' : 'Source assessment'} <span>#{scan.id.slice(0, 8)}</span></h2><p>{projects.find(item => item.id === scan.project_id)?.name || 'Project assessment'}</p></div><span className={`status-pill status-${scan.state}`}><i />{statusLabel}</span></div><div className="summary-stats"><div><small>DETECTED ISSUES</small><strong>{scan.state === 'completed' || findings.length > 0 ? findings.length : '—'}</strong><span>Require review and validation</span></div><div><small>ANALYSIS</small><strong>{scan.target_url ? 'Website included' : 'Source only'}</strong><span>See report for coverage and limitations</span></div><div><small>REPORT</small><strong>{report ? (report.kind === 'partial' ? 'Partial' : 'Ready') : ['failed', 'cancelled'].includes(scan.state) ? 'Not available' : 'In preparation'}</strong><span>{report ? 'Available in three formats' : 'Available when analysis finishes'}</span></div></div><div className="summary-bottom"><p><strong>Declared scope:</strong> {scan.scope_note || 'Recorded with this assessment'}</p>{scan.target_url && <p><strong>Website:</strong> {scan.target_url}</p>}{scan.reserved_credits > 0 && <p><strong>AI model:</strong> {modelOptions.find(option => option.id === scan.model_id)?.label || scan.model_id} · {scan.charged_credits.toLocaleString()} credits used from {scan.reserved_credits.toLocaleString()} reserved</p>}{canAssess && (scan.state === 'authorized' || scan.state === 'queued') && <button className="text-button danger" disabled={busy} type="button" onClick={() => void cancelScan()}>Cancel assessment</button>}{canAssess && scan.retry_supported && (scan.state === 'failed' || scan.state === 'cancelled') && <button className="text-button" disabled={busy} type="button" onClick={() => void retryScan()}>Retry assessment →</button>}</div></section>}
 
         {view === 'assessments' && showCreate && <section className="create-layout" id="new-assessment">
-          <form className="form-card" onSubmit={startScan}>
-            <div className="section-heading"><div><p className="eyebrow">NEW ASSESSMENT</p><h2 data-fd-id="form-title">Submit an application</h2><p data-fd-id="form-description">{!sourceScansAvailable ? 'Assessment execution is temporarily unavailable.' : webScansAvailable ? 'Add source code, a verified website, or both, then confirm your authority to assess them.' : 'Add a source ZIP archive and confirm your authority to assess it.'}</p></div><button className="text-button" type="button" onClick={() => setShowCreate(false)}>Close</button></div>
-            <div className="form-body">
-              <h3><span>01</span> Project</h3>
-              <div className="project-row"><label>Project<select data-fd-id="field-project" value={projectId} onChange={e => setProjectId(e.target.value)} required><option value="">Select a project</option>{projects.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label><button className="outline-button" type="button" onClick={() => setView('projects')}>Manage projects</button></div>
-              <h3><span>02</span> Application source or website</h3>
-              <label className={`upload-zone ${sourceFile ? 'has-file' : ''}`}><input type="file" accept=".zip,application/zip" onChange={e => setSourceFile(e.target.files?.[0] ?? null)} /><span className="upload-symbol">ZIP</span><strong>{sourceFile ? sourceFile.name : `Choose a ZIP archive${webScansAvailable ? ' (optional)' : ''}`}</strong><small>{sourceFile ? `${(sourceFile.size / 1024).toFixed(1)} KB - Ready to upload` : 'ZIP format - Up to 50 MB'}</small></label>
-              {webScansAvailable && <label>Website URL (optional)<input type="url" value={targetUrl} maxLength={2048} onChange={e => { setTargetUrl(e.target.value); setWebProof(null) }} placeholder="https://your-app.example.com" /></label>}
-              {webScansAvailable && targetUrl.trim() && <div className="web-proof"><button className="outline-button" type="button" disabled={busy || !projectId} onClick={() => void startWebProof()}>Get verification code</button>{webProof && <div><p>Place this exact code at <strong>{webProof.verification_url}</strong></p><code>{webProof.token}</code><p>Make the file publicly readable, then verify this site.</p><button className="outline-button" type="button" disabled={busy || webProof.verified} onClick={() => void verifyWebProof()}>{webProof.verified ? 'Site verified' : 'Verify site'}</button></div>}</div>}
-              <h3><span>03</span> Assessment depth</h3>
-              {sourceMode !== 'local_static' && <label>AI model<select value={modelId} onChange={e => setModelId(e.target.value)} required>{modelOptions.map(option => <option key={option.id} value={option.id}>{option.label} · {option.prompt_credit_rate} input / {option.completion_credit_rate} output credits per token</option>)}</select></label>}
-              <div className="profile-options" role="radiogroup" aria-label="Assessment depth">
-                {([
-                  ['quick', 'Quick', sourceMode === 'local_static' ? 'Dependency checks' : 'Focused HexStrike review'],
-                  ['standard', 'Standard', sourceMode === 'local_static' ? 'Dependencies and selected code checks' : 'Broader HexStrike review'],
-                  ['deep', 'Deep', sourceMode === 'local_static' ? 'Selected code checks with a higher finding limit' : 'Highest HexStrike work budget'],
-                ] as const).map(([value, title, description]) => <label key={value} className={assessmentProfile === value ? 'profile-selected' : ''}><input type="radio" name="assessment-depth" value={value} checked={assessmentProfile === value} onChange={() => setAssessmentProfile(value)} /><strong>{title}</strong><small>{description}</small></label>)}
+          <form className="form-card" aria-labelledby="assessment-form-title" onSubmit={startScan}>
+            <div className="section-heading">
+              <div>
+                <h2 id="assessment-form-title" data-fd-id="form-title">New assessment</h2>
+                <p data-fd-id="form-description">{webScansAvailable ? 'Review submitted source or a verified website.' : 'Paste text or choose files, a folder, or a ZIP archive for review.'}</p>
               </div>
-              <h3><span>04</span> Assessment scope</h3>
-              <label>What should this assessment cover?<input data-fd-id="field-scope" required value={scopeNote} maxLength={2000} onChange={e => setScopeNote(e.target.value)} placeholder={webScansAvailable ? 'For example, the application source and its public website' : 'For example, the uploaded application source and its dependencies'} /></label>
-              <p className="coverage-note"><strong>Current coverage:</strong> {sourceMode === 'local_static' ? 'Exact Python package pins and selected Python source patterns.' : 'Automated source analysis within the approved scope and assessment limits.'} Review the report for coverage and limitations.</p>
-              {sourceMode === 'local_static' ? <label className="attestation"><input required type="checkbox" checked={authorized} onChange={e => setAuthorized(e.target.checked)} /><span>I own or have permission to assess the submitted application and website.</span></label> : !assessmentAuthorization.active ? <p className="coverage-note">An organization owner must approve assessment scope in Administration before scans can start.</p> : null}
-              <button className="primary-button submit-button" disabled={busy || !sourceScansAvailable || (sourceMode === 'local_static' ? !authorized : !modelId || !assessmentAuthorization.active || (sourceFile !== null && !assessmentAuthorization.source_allowed) || (!!targetUrl.trim() && !assessmentAuthorization.url_allowed)) || (!sourceFile && !targetUrl.trim()) || !webTargetReady || !organizationId.trim() || !projectId.trim() || !token.trim()} type="submit">{busy ? 'Starting assessment...' : 'Start assessment'}</button>
+              <button className="text-button" type="button" disabled={busy} onClick={() => { setShowCreate(false); setSubmissionError('') }}>Close</button>
             </div>
+            <fieldset className="form-body" disabled={busy}>
+              <div className="project-row"><label>Project<select name="project" data-fd-id="field-project" value={projectId} onChange={e => setProjectId(e.target.value)} required><option value="">Select a project</option>{projects.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label><button className="outline-button" type="button" onClick={() => setView('projects')}>Manage projects</button></div>
+              <h3>{webScansAvailable && sourceForm.mode === 'archive' ? 'Application source or website' : 'Application source'}</h3>
+              <SourcePicker draft={sourceDraft} error={sourceError}
+                onModeChange={mode => {
+                  setSourceForm(current => ({ ...current, mode }))
+                  if (mode !== 'archive') {
+                    setTargetUrl('')
+                    setWebProof(null)
+                  }
+                }}
+                onChange={draft => setSourceForm(current => ({ ...current, drafts: { ...current.drafts, [draft.mode]: draft } }))} />
+              {sourceForm.mode === 'archive' && (webScansAvailable || website) && <label>Website URL (optional)<input name="target_url" type="url" value={targetUrl} maxLength={2048} autoComplete="off" spellCheck={false} onChange={e => { setTargetUrl(e.target.value); setWebProof(null) }} placeholder="https://your-app.example.com…" /></label>}
+              {webScansAvailable && website && <div className="web-proof" aria-live="polite"><button className="outline-button" type="button" disabled={busy || !projectId} onClick={() => void startWebProof()}>Get DNS record</button>{matchingWebProof && <div><p>Create a <strong>{matchingWebProof.record_type}</strong> record at <strong>{matchingWebProof.dns_name}</strong> with this exact value:</p><code>{matchingWebProof.dns_value}</code><p>Wait for DNS to publish the record, then verify this site.</p><button className="outline-button" type="button" disabled={busy || matchingWebProof.verified} onClick={() => void verifyWebProof()}>{matchingWebProof.verified ? 'DNS verified' : 'Verify DNS'}</button></div>}</div>}
+              <h3>Model and assessment mode</h3>
+              <label>AI model<select name="model_id" data-fd-id="field-model" value={modelOptions.length ? modelId : ''} onChange={e => setModelId(e.target.value)} disabled={!modelOptions.length} aria-describedby={selectedModel ? 'model-credit-rates' : undefined} required>{!modelOptions.length && <option value="">No models available</option>}{modelOptions.map(option => <option key={option.id} value={option.id}>{option.label}</option>)}</select></label>
+              {selectedModel && <p className="source-hint" id="model-credit-rates">{selectedModel.prompt_credit_rate} input / {selectedModel.completion_credit_rate} output credits per token</p>}
+              <div className="profile-options" role="radiogroup" aria-label="Assessment mode">
+                {reviewProfiles.map(([value, title, description]) => <label key={value} className={assessmentProfile === value ? 'profile-selected' : ''} data-fd-id={`profile-${value}`}><input type="radio" name="assessment-depth" value={value} checked={assessmentProfile === value} onChange={() => setAssessmentProfile(value)} /><strong>{title}</strong><small>{description}</small></label>)}
+              </div>
+              <h3>Assessment scope</h3>
+              <label>What should this assessment cover?<input name="scope_note" data-fd-id="field-scope" required value={scopeNote} maxLength={2000} autoComplete="off" onChange={e => setScopeNote(e.target.value)} placeholder={webScansAvailable ? 'For example, the application source and its public website…' : 'For example, the uploaded application source and its dependencies…'} /></label>
+              <p className="coverage-note" data-fd-id="text-coverage">The report describes the scope, checks, and limitations of this assessment.</p>
+              <div id="assessment-form-status" aria-live="polite" className="assessment-form-status">
+                {availabilityNotice && <p>{availabilityNotice}</p>}
+                {!availabilityNotice && website && !webTargetReady && <p>{webScansAvailable ? 'Website verification is required.' : 'Website assessments are currently unavailable.'}</p>}
+                {sourceScansAvailable && !selectedModel && <p>{loadedModels === null
+                  ? 'Model options could not be loaded. Refresh from Projects or contact your workspace administrator.'
+                  : modelOptions.length ? 'Select an available AI model.' : 'No AI model is available for this organization.'}</p>}
+                {authorizationNotice && <p>{authorizationNotice}</p>}
+              </div>
+              {submissionError && <p className="source-error" id="assessment-submission-error" role="alert">{submissionError}</p>}
+              <button className="primary-button submit-button" data-fd-id="btn-start-assessment" disabled={!canStartAssessment} type="submit"
+                aria-describedby={submissionError ? 'assessment-form-status assessment-submission-error' : 'assessment-form-status'}>{busy ? 'Starting assessment…' : 'Start assessment'}</button>
+            </fieldset>
           </form>
         </section>}
 
         {(view === 'overview' || view === 'assessments') && <section className="recent-section" aria-label="Assessment history">
           <div className="section-title-row"><div><p className="eyebrow">ACROSS YOUR PROJECTS</p><h2>{view === 'overview' ? 'Latest assessments' : 'All assessments'}</h2></div><button className="text-button" type="button" onClick={() => void refreshOrganizationData(organizationId, token)}>Refresh →</button></div>
           {view === 'assessments' && <div className="assessment-filters"><input aria-label="Search assessments" value={scanQuery} onChange={e => setScanQuery(e.target.value)} placeholder="Search ID, project, or status" /><select aria-label="Filter assessments by project" value={scanProjectFilter} onChange={e => setScanProjectFilter(e.target.value)}><option value="all">All projects</option>{projects.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select></div>}
-          <div className="recent-list">{(view === 'overview' ? organizationScans.slice(0, 5) : visibleOrganizationScans).length ? (view === 'overview' ? organizationScans.slice(0, 5) : visibleOrganizationScans).map(item => <button key={item.id} type="button" onClick={() => void openScan(item.id).catch(cause => setError(String(cause)))}><span className="recent-icon">▤</span><span><strong>{item.project_name}</strong><small>Assessment #{item.id.slice(0, 8)} · {new Date(item.created_at).toLocaleDateString()}</small></span><em>{item.state}</em><span>→</span></button>) : <div className="empty-activity"><h3>{organizationScans.length ? 'No assessments match your filters' : 'No assessments yet'}</h3><p>{organizationScans.length ? 'Try a different project or search.' : 'Submit a ZIP archive to get findings and a report.'}</p>{canAssess && !organizationScans.length && <button className="primary-button" type="button" onClick={() => { setView('assessments'); setShowCreate(true) }}>Start an assessment</button>}</div>}</div>
+          <div className="recent-list">{(view === 'overview' ? organizationScans.slice(0, 5) : visibleOrganizationScans).length ? (view === 'overview' ? organizationScans.slice(0, 5) : visibleOrganizationScans).map(item => <button key={item.id} type="button" onClick={() => void openScan(item.id).catch(cause => setError(String(cause)))}><span className="recent-icon">▤</span><span><strong>{item.project_name}</strong><small>Assessment #{item.id.slice(0, 8)} · {new Date(item.created_at).toLocaleDateString()}</small></span><em>{item.state}</em><span>→</span></button>) : <div className="empty-activity"><h3>{organizationScans.length ? 'No assessments match your filters' : 'No assessments yet'}</h3><p>{organizationScans.length ? 'Try a different project or search.' : 'Assessments and their reports will appear here.'}</p>{canAssess && !organizationScans.length && <button className="primary-button" type="button" onClick={() => { setView('assessments'); setShowCreate(true) }}>Start an assessment</button>}</div>}</div>
         </section>}
 
-        {view === 'overview' && organizationFindings.length > 0 && <section className="organization-findings"><div className="section-title-row"><div><p className="eyebrow">REQUIRES REVIEW</p><h2>Recent findings</h2></div><button className="text-button" type="button" onClick={() => setView('findings')}>View all →</button></div><div className="organization-finding-list">{organizationFindings.slice(0, 5).map(item => <button key={item.id} type="button" onClick={() => void openScan(item.scan_id).catch(cause => setError(String(cause)))}><span><strong>{item.title || item.advisory_id}</strong><small>{item.project_name} · {item.dependency || 'Python source'}</small></span><span className="detected-pill">{item.state}</span><span>View assessment →</span></button>)}</div></section>}
+        {view === 'overview' && organizationFindings.length > 0 && <section className="organization-findings"><div className="section-title-row"><div><p className="eyebrow">REQUIRES REVIEW</p><h2>Recent findings</h2></div><button className="text-button" type="button" onClick={() => setView('findings')}>View all →</button></div><div className="organization-finding-list">{organizationFindings.slice(0, 5).map(item => <button key={item.id} type="button" onClick={() => void openScan(item.scan_id).catch(cause => setError(String(cause)))}><span><strong>{item.title || item.advisory_id}</strong><small>{item.project_name} · {findingComponent(item)}</small></span><span className="detected-pill">{item.state}</span><span>View assessment →</span></button>)}</div></section>}
 
         {view === 'overview' && <section className="overview-projects"><div className="section-title-row"><div><p className="eyebrow">SOURCE ORGANIZATION</p><h2>Projects</h2></div><button className="text-button" type="button" onClick={() => setView('projects')}>View all →</button></div><div className="project-shortcuts">{projects.slice(0, 4).map(item => <button key={item.id} type="button" onClick={() => void selectProject(item.id)}><strong>{item.name}</strong><span>{organizationScans.filter(scanItem => scanItem.project_id === item.id).length} recent assessments →</span></button>)}</div></section>}
 
-        {view === 'findings' && <section className="organization-findings"><div className="section-title-row"><div><p className="eyebrow">DETECTED ISSUES</p><h2>Findings across projects</h2><p>Scanner detections need review and validation.</p></div><button className="text-button" type="button" onClick={() => void refreshOrganizationData(organizationId, token)}>Refresh →</button></div><div className="assessment-filters"><input aria-label="Search all findings" value={findingQuery} onChange={e => setFindingQuery(e.target.value)} placeholder="Search advisory, component, or project" /><select aria-label="Filter all findings by source" value={findingSource} onChange={e => setFindingSource(e.target.value)}><option value="all">All sources</option><option value="sca">Dependencies</option><option value="sast">Code checks</option><option value="hexstrike">HexStrike</option></select></div><div className="organization-finding-list">{visibleOrganizationFindings.length ? visibleOrganizationFindings.map(item => <button key={item.id} type="button" onClick={() => void openScan(item.scan_id).catch(cause => setError(String(cause)))}><span><strong>{item.title || item.advisory_id}</strong><small>{item.project_name} · {item.dependency || 'Python source'} · {item.source_manifest}</small></span><span className="detected-pill">{item.state}</span><span>View assessment →</span></button>) : <div className="empty-activity"><h3>{organizationFindings.length ? 'No findings match your filters' : 'No findings to review'}</h3><p>{organizationFindings.length ? 'Try a different search or source.' : 'Findings appear after a supported assessment completes. An empty list does not establish that source is secure.'}</p></div>}</div></section>}
+        {view === 'findings' && <IssuesWorkspace token={token} organizationId={organizationId.trim()} projectId={projectId.trim()} members={members} scans={organizationScans} canWrite={canAssess} onError={message => setError(message)} />}
 
-        {view === 'assessments' && scan && <><section className="results-section" id="findings"><div className="section-title-row"><div><p className="eyebrow">ANALYSIS RESULTS</p><h2>Detected findings <span className="count">{findings.length}</span></h2><p>These results identify issues for review. They do not establish exploitability.</p></div></div><div className="results-card"><div className="results-toolbar"><label className="search-field"><span aria-hidden="true">⌕</span><input aria-label="Search findings" value={findingQuery} onChange={e => setFindingQuery(e.target.value)} placeholder="Search advisory or component" /></label><select aria-label="Filter findings by source" value={findingSource} onChange={e => setFindingSource(e.target.value)}><option value="all">All sources</option><option value="sca">Dependencies</option><option value="sast">Code checks</option><option value="hexstrike">HexStrike</option></select></div>{visibleFindings.length ? <div className="finding-table"><div className="table-head"><span>FINDING</span><span>COMPONENT</span><span>SOURCE</span><span>STATUS</span></div>{visibleFindings.map(item => <details className="finding-row" key={item.id}><summary><strong>{item.title || item.advisory_id}</strong><span>{item.dependency || (item.source === 'hexstrike' ? 'Application' : 'Python source')}</span><span>{item.source === 'sca' ? 'Dependency' : item.source === 'hexstrike' ? 'HexStrike' : 'Code check'}</span><span className="detected-pill">{item.state}</span></summary><div className="finding-detail">{item.explanation && <p>{item.explanation}</p>}{item.severity && <span>Severity: {item.severity}</span>}{item.source_manifest && <span>Source: {item.source_manifest}</span>}<span>Scanner: {item.scanner_version}</span><span>Database: {item.database_version}</span></div></details>)}</div> : <p className="empty">{findings.length ? 'No findings match your filters.' : scan.state === 'completed' ? 'No findings were recorded within the assessed scope. Review the report for coverage and limitations.' : ['failed', 'cancelled'].includes(scan.state) ? 'This assessment did not produce findings. Review its activity before retrying.' : 'Findings will appear when analysis is complete. Review the report for coverage and limitations.'}</p>}</div></section><div className="lower-grid"><section className="detail-card" id="activity"><div className="section-title-row"><div><p className="eyebrow">ASSESSMENT HISTORY</p><h2>Activity</h2></div><span className="heading-glyph">◷</span></div>{events.length ? <ol className="activity-list">{events.map(item => <li key={item.sequence} className={item.kind === 'warning' ? 'activity-warning' : undefined}><span className="activity-node" /><div><strong>{priorEventLabels[item.summary] || item.summary}</strong><small>{item.created_at ? <time dateTime={item.created_at}>{activityTime(item.created_at)}</time> : 'Recorded activity'}</small></div></li>)}</ol> : <p className="empty">Updates will appear here as the assessment progresses.</p>}</section><section className="detail-card" id="report"><div className="section-title-row"><div><p className="eyebrow">DELIVERABLE</p><h2>Assessment report</h2></div><span className="heading-glyph">▤</span></div>{report ? <><p className="report-description">The report includes declared scope, detected issues, scanner provenance, and coverage limitations.</p><div className="report-actions"><button type="button" onClick={() => void downloadReport('pdf')}>↓ PDF</button><button type="button" onClick={() => void downloadReport('docx')}>↓ DOCX</button><button type="button" onClick={() => void downloadReport('md')}>↓ Markdown</button></div><button className="text-button preview-toggle" type="button" onClick={() => setShowReportText(value => !value)}>{showReportText ? 'Hide report text' : 'Read report text'} →</button>{showReportText && <pre className="report-text">{report.markdown}</pre>}</> : <p className="empty">{scan.state === 'completed' ? 'Your report could not be loaded. Check status to try again.' : ['failed', 'cancelled'].includes(scan.state) ? 'No report is available for this assessment.' : 'Your report will be available when the assessment is complete.'}</p>}</section></div><section className="question-card"><div><p className="eyebrow">ASSESSMENT ASSISTANT</p><h2>Ask about this assessment</h2><p>Answers use the recorded status, findings, and report availability.</p></div><form className="question" onSubmit={ask}><input aria-label="Question about assessment" value={question} onChange={e => setQuestion(e.target.value)} placeholder="What is the current status?" maxLength={500} /><button className="primary-button" disabled={busy || !question.trim()}>Ask →</button></form>{answer && <p className="answer">{answer}</p>}</section></>}
+        {view === 'assessments' && scan && <><section className="results-section" id="findings"><div className="section-title-row"><div><p className="eyebrow">ANALYSIS RESULTS</p><h2>Detected findings <span className="count">{findings.length}</span></h2><p>These results identify issues for review. They do not establish exploitability.</p></div></div><div className="results-card"><div className="results-toolbar"><label className="search-field"><span aria-hidden="true">⌕</span><input aria-label="Search findings" value={findingQuery} onChange={e => setFindingQuery(e.target.value)} placeholder="Search advisory or component" /></label><select aria-label="Filter findings by source" value={findingSource} onChange={e => setFindingSource(e.target.value)}>{findingSourceOptions.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></div>{visibleFindings.length ? <div className="finding-table"><div className="table-head"><span>FINDING</span><span>COMPONENT</span><span>SOURCE</span><span>STATUS</span></div>{visibleFindings.map(item => <details className="finding-row" key={item.id}><summary><strong>{item.title || item.advisory_id}</strong><span>{findingComponent(item)}</span><span>{findingSourceLabel(item.source)}</span><span className="detected-pill">{item.state}</span></summary><div className="finding-detail">{item.explanation && <p>{item.explanation}</p>}{item.severity && <span>Severity: {item.severity}</span>}{item.source_manifest && <span>Source: {item.source_manifest}</span>}<span>Scanner: {item.scanner_version}</span><span>Database: {item.database_version}</span></div></details>)}</div> : <p className="empty">{findings.length ? 'No findings match your filters.' : scan.state === 'completed' ? 'No findings were recorded within the assessed scope. Review the report for coverage and limitations.' : ['failed', 'cancelled'].includes(scan.state) ? 'This assessment did not produce findings. Review its activity before retrying.' : 'Findings will appear when analysis is complete. Review the report for coverage and limitations.'}</p>}</div></section><div className="lower-grid"><section className="detail-card" id="activity"><div className="section-title-row"><div><p className="eyebrow">ASSESSMENT HISTORY</p><h2>Activity</h2></div><span className="heading-glyph">◷</span></div>{events.length ? <ol className="activity-list">{events.map(item => <li key={item.sequence} className={item.kind === 'warning' ? 'activity-warning' : undefined}><span className="activity-node" /><div><strong>{priorEventLabels[item.summary] || item.summary}</strong><small>{item.created_at ? <time dateTime={item.created_at}>{activityTime(item.created_at)}</time> : 'Recorded activity'}</small></div></li>)}</ol> : <p className="empty">Updates will appear here as the assessment progresses.</p>}</section><section className="detail-card" id="report"><div className="section-title-row"><div><p className="eyebrow">DELIVERABLE</p><h2>{report?.kind === 'partial' ? 'Partial assessment report' : 'Assessment report'}</h2></div><span className="heading-glyph">▤</span></div>{report ? <><p className="report-description">{report.kind === 'partial' ? 'This report covers the progress recorded before the assessment ended.' : 'The report includes declared scope, detected issues, scanner provenance, and coverage limitations.'}</p><div className="report-actions"><button type="button" onClick={() => void downloadReport('pdf')}>↓ PDF</button><button type="button" onClick={() => void downloadReport('docx')}>↓ DOCX</button><button type="button" onClick={() => void downloadReport('md')}>↓ Markdown</button></div><button className="text-button preview-toggle" type="button" onClick={() => setShowReportText(value => !value)}>{showReportText ? 'Hide report text' : 'Read report text'} →</button>{showReportText && <pre className="report-text">{report.markdown}</pre>}</> : <p className="empty">{scan.state === 'completed' ? 'Your report could not be loaded. Check status to try again.' : ['failed', 'cancelled'].includes(scan.state) ? 'No report is available for this assessment.' : 'Your report will be available when the assessment is complete.'}</p>}</section></div><section className="question-card"><div><p className="eyebrow">ASSESSMENT ASSISTANT</p><h2>Ask about this assessment</h2><p>Answers use the recorded status, findings, and report availability.</p></div><form className="question" onSubmit={ask}><input aria-label="Question about assessment" value={question} onChange={e => setQuestion(e.target.value)} placeholder="What is the current status?" maxLength={500} /><button className="primary-button" disabled={busy || !question.trim()}>Ask →</button></form>{answer && <p className="answer">{answer}</p>}</section></>}
 
       </main>
     </div>

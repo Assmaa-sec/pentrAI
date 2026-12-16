@@ -20,6 +20,7 @@ class ReportPdfTests(unittest.TestCase):
             "HexStrike tool calls: 3.\n\n"
             "## Review the dependency lockfile\n\n"
             "Severity: medium\n\n"
+            "Source review tool calls: copied text\n\n"
             f"Evidence SHA-256: {digest}\n"
         )
         cover, overview, details = _page_streams(render_pdf(
@@ -27,6 +28,7 @@ class ReportPdfTests(unittest.TestCase):
             detections=[("Review the dependency lockfile", "medium")],
         ))
         self.assertIn(b"(2026-11-23)", cover)
+        self.assertIn(b"(SECURITY REVIEW)", cover)
         self.assertIn(b"(Findings at a glance)", overview)
         self.assertIn(b"(Review the dependency lockfile)", overview)
         self.assertIn(b"(Medium)", overview)
@@ -49,6 +51,15 @@ class ReportPdfTests(unittest.TestCase):
         self.assertIn(b"(Sample-archive.zip & notes)", overview)
         self.assertIn(b"(Coverage and limitations)", overview)
         self.assertIn(b"(No findings were detected within the stated coverage.)", overview)
+
+    def test_source_review_overview_keeps_coverage_and_separates_details(self):
+        markdown = ("# PentrAI assessment\n\nSource review tool calls: 1.\n\n"
+                    "Coverage: Only the submitted snapshot was available.\n\n"
+                    "## Review the owned file\n\nSeverity: low\n")
+        cover, overview, details = _page_streams(render_pdf(markdown, detections=[]))
+        self.assertIn(b"(SOURCE CODE REVIEW)", cover)
+        self.assertIn(b"(Only the submitted snapshot was available.)", overview)
+        self.assertIn(b"(Review the owned file)", details)
 
     def test_legacy_text_and_long_code_blocks_survive_pagination(self):
         fence = "\x60" * 3

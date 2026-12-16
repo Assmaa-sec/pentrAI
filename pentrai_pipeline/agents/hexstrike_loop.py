@@ -17,6 +17,7 @@ class HexStrikeSession(Protocol):
 
 
 Guard = Callable[[str, dict[str, Any]], Awaitable[None]]
+PUBLISH_REPORT_TOOL = "publish_report"
 
 
 @dataclass(frozen=True)
@@ -35,6 +36,8 @@ class LoopResult:
     explanation: str
     usage: dict[str, int] = field(default_factory=dict)
     events: list[dict[str, Any]] = field(default_factory=list)
+    report_markdown: str | None = None
+    coverage: dict[str, Any] | None = None
 
 
 async def run_hexstrike_loop(
@@ -92,6 +95,15 @@ async def run_hexstrike_loop(
                 raise ValueError("HexStrike tool arguments must be an object")
             await guard(name, arguments)
             output = await session.call_tool(name, arguments)
+            if name == PUBLISH_REPORT_TOOL and not (
+                    isinstance(output, dict) and output.get("isError")):
+                submission = getattr(session, "submission", None)
+                if submission is None:
+                    raise ValueError("report tool did not accept a report")
+                result.report_markdown = submission.markdown
+                result.coverage = submission.coverage
+                result.explanation = "Agent report submitted through publish_report"
+                return result
             serialized = json.dumps(output, default=str, ensure_ascii=False)
             digest = hashlib.sha256(serialized.encode()).hexdigest()
             argument_digest = hashlib.sha256(json.dumps(arguments, sort_keys=True,

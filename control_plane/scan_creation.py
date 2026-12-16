@@ -10,13 +10,13 @@ from sqlalchemy.orm import Session
 
 from .events import append_visible_event
 from .models import (
-    AuditEvent, IdempotencyRecord, Membership, OutboxEvent,
+    ACTIVE_EXECUTION_BACKENDS, AuditEvent, IdempotencyRecord, Membership, OutboxEvent,
     Project, Scan, ScanState, SourceArtifact, WebTargetProof,
 )
 from .web_targets import normalize_target_url, WebTargetRejected, _aware
 from .organization_authorization import active_authorization, OrganizationAuthorizationRejected
 from .credits import CreditRejected, reserve_scan_credits
-from .model_catalog import model_options
+from .model_catalog import priced_model_options
 
 
 class CreateScanRejected(ValueError):
@@ -32,23 +32,23 @@ def create_scan(
     *,
     scope_note: str,
     profile: str,
-    authorized: bool,
     idempotency_key: str,
     target_url: str | None = None,
     web_target_proof_id: str | None = None,
     execution_backend: str = "hexstrike",
     model_id: str = "managed",
 ) -> Scan:
-    if execution_backend not in {"hexstrike", "hexstrike_local", "local_static"}:
+    if execution_backend not in ACTIVE_EXECUTION_BACKENDS:
         raise CreateScanRejected("unknown scan execution backend")
-    if target_url and execution_backend != "hexstrike":
-        raise CreateScanRejected("website scans require native HexStrike execution")
-    if (execution_backend == "local_static" and not authorized) or not scope_note.strip() or len(scope_note) > 2000:
-        raise CreateScanRejected("assessment authorization and bounded scope are required")
+    if target_url and execution_backend not in {"hexstrike", "hexstrike_local"}:
+        raise CreateScanRejected("website scans require HexStrike execution")
+    if not scope_note.strip() or len(scope_note) > 2000:
+        raise CreateScanRejected("bounded assessment scope is required")
     if profile not in {"quick", "standard", "deep"}:
         raise CreateScanRejected("unknown scan profile")
-    option = model_options().get(model_id) if execution_backend != "local_static" else None
-    if execution_backend != "local_static" and option is None:
+    catalog, _ = priced_model_options(session)
+    option = catalog.get(model_id)
+    if option is None:
         raise CreateScanRejected("unknown model option")
     if not idempotency_key or len(idempotency_key) > 200:
         raise CreateScanRejected("bounded idempotency key required")
@@ -111,18 +111,15 @@ def create_scan(
         ):
             raise CreateScanRejected("idempotency key reused for another scan")
         return scan
-    authorization = None
-    if execution_backend != "local_static":
-        try:
-            authorization = active_authorization(session, organization_id,
-                                                 source=artifact is not None,
-                                                 url=bool(normalized_url))
-        except OrganizationAuthorizationRejected as exc:
-            raise CreateScanRejected(str(exc)) from exc
+    try:
+        authorization = active_authorization(session, organization_id,
+                                             source=artifact is not None, url=bool(normalized_url))
+    except OrganizationAuthorizationRejected as exc:
+        raise CreateScanRejected(str(exc)) from exc
     scan = Scan(
         organization_id=organization_id,
         project_id=project_id,
-        authorization_id=authorization.id if authorization else None,
+        authorization_id=authorization.id,
         source_artifact_id=source_artifact_id,
         source_digest=artifact.sha256 if artifact else hashlib.sha256(b"").hexdigest(),
         target_url=normalized_url,
@@ -131,19 +128,18 @@ def create_scan(
         scope_note=scope_note.strip(),
         profile=profile,
         model_id=model_id,
-        prompt_credit_rate=option.prompt_credit_rate if option else 1,
-        completion_credit_rate=option.completion_credit_rate if option else 1,
+        prompt_credit_rate=option.prompt_credit_rate,
+        completion_credit_rate=option.completion_credit_rate,
         dynamic_authorized=bool(normalized_url),
         execution_backend=execution_backend,
         state=ScanState.AUTHORIZED,
     )
     session.add(scan)
     session.flush()
-    if execution_backend != "local_static":
-        try:
-            reserve_scan_credits(session, scan)
-        except CreditRejected as exc:
-            raise CreateScanRejected(str(exc)) from exc
+    try:
+        reserve_scan_credits(session, scan)
+    except CreditRejected as exc:
+        raise CreateScanRejected(str(exc)) from exc
     audit = AuditEvent(
         organization_id=organization_id,
         scan_id=scan.id,
@@ -152,8 +148,9 @@ def create_scan(
         payload={"source_artifact_id": source_artifact_id, "target_url": normalized_url,
                  "web_target_proof_id": web_target_proof_id, "scope_digest": scope_digest,
                  "profile": profile, "execution_backend": execution_backend,
-                 "model_id": model_id,
-                 "organization_authorization_id": authorization.id if authorization else None},
+                 "model_id": model_id, "prompt_credit_rate": scan.prompt_credit_rate,
+                 "completion_credit_rate": scan.completion_credit_rate,
+                 "organization_authorization_id": authorization.id},
     )
     session.add(audit)
     session.flush()

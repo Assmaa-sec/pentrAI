@@ -2,14 +2,37 @@
 
 from __future__ import annotations
 
-from sqlalchemy import select
+import json
+import os
+
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
-from .models import (AuditEvent, OrganizationCreditAccount, Scan,
+from .models import (ACTIVE_EXECUTION_BACKENDS, AuditEvent, OrganizationCreditAccount, Scan,
                      ScanCreditReservation, utcnow)
 
 
 PROFILE_CREDITS = {"quick": 20_000, "standard": 80_000, "deep": 200_000}
+
+
+def profile_credits() -> dict[str, int]:
+    """Return the deployment's per-mode reservations.
+
+    The full HexStrike catalog is large, so operators with paid or metered
+    providers can raise these values without a code change. Defaults stay the
+    documented pilot values when the environment override is absent.
+    """
+    raw = os.getenv("PENTRAI_PROFILE_CREDITS_JSON")
+    if raw is None:
+        return dict(PROFILE_CREDITS)
+    try:
+        values = json.loads(raw)
+    except (TypeError, ValueError) as exc:
+        raise CreditRejected("assessment credit configuration is invalid") from exc
+    if (not isinstance(values, dict) or set(values) != set(PROFILE_CREDITS)
+            or any(type(value) is not int or value <= 0 for value in values.values())):
+        raise CreditRejected("assessment credit configuration is invalid")
+    return values
 
 
 class CreditRejected(ValueError):
@@ -28,20 +51,28 @@ def grant_credits(session: Session, organization_id: str, amount: int, *,
                                             available=0, reserved=0, spent=0)
         session.add(account)
         session.flush()
-    account.available += amount
+    applied = session.execute(update(OrganizationCreditAccount).where(
+        OrganizationCreditAccount.organization_id == organization_id,
+        OrganizationCreditAccount.available <= 2_147_483_647 - amount,
+    ).values(available=OrganizationCreditAccount.available + amount))
+    if not applied.rowcount:
+        raise CreditRejected("credit grant exceeds supported balance")
     session.add(AuditEvent(organization_id=organization_id, actor_id=actor_id,
                            action="credits.granted", payload={"amount": amount, "reason": reason}))
 
 
 def reserve_scan_credits(session: Session, scan: Scan) -> ScanCreditReservation:
-    if scan.execution_backend == "local_static" or scan.profile not in PROFILE_CREDITS:
+    if scan.execution_backend not in ACTIVE_EXECUTION_BACKENDS:
+        raise CreditRejected("native scan and known profile required")
+    credits = profile_credits()
+    if scan.profile not in credits:
         raise CreditRejected("native scan and known profile required")
     existing = session.get(ScanCreditReservation, scan.id)
     if existing is not None:
         return existing
     account = session.scalar(select(OrganizationCreditAccount).where(
         OrganizationCreditAccount.organization_id == scan.organization_id).with_for_update())
-    amount = PROFILE_CREDITS[scan.profile] * max(scan.prompt_credit_rate, scan.completion_credit_rate)
+    amount = credits[scan.profile] * max(scan.prompt_credit_rate, scan.completion_credit_rate)
     if account is None or account.available < amount:
         raise CreditRejected("insufficient assessment credits")
     account.available -= amount

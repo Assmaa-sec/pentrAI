@@ -4,8 +4,11 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
+    "test": "node --test tests/progress.test.mjs tests/sourceArchive.test.mjs tests/api.test.mjs",
     "test:progress": "node --test tests/progress.test.mjs",
+    "test:e2e": "npm run build && playwright test",
     "dev": "vite --configLoader native --host 127.0.0.1",
+    "preview": "vite preview --configLoader native --host 127.0.0.1 --port 5173",
     "build": "tsc --noEmit && vite build --configLoader native"
   },
   "dependencies": {
@@ -13,6 +16,7 @@
     "react-dom": "19.3.0"
   },
   "devDependencies": {
+    "@playwright/test": "^1.66.0",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
     "typescript": "7.0.2",

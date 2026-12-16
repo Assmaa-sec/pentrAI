@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import unittest
+from unittest.mock import patch
 
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
@@ -58,6 +60,21 @@ class CreditLedgerTests(unittest.TestCase):
         with self.assertRaises(CreditRejected):
             settle_scan_credits(self.session, self.scan,
                                 {"prompt_tokens": 20, "completion_tokens": 16})
+
+    def test_profile_reservations_can_be_raised_for_the_full_catalog(self):
+        with patch.dict(os.environ, {
+            "PENTRAI_PROFILE_CREDITS_JSON":
+                '{"quick":2000000,"standard":6000000,"deep":12000000}',
+        }):
+            grant_credits(self.session, self.org_id, 5_000_000,
+                          actor_id=self.user_id, reason="owned test allocation")
+            reservation = reserve_scan_credits(self.session, self.scan)
+            self.assertEqual(2_000_000, reservation.reserved_credits)
+        with patch.dict(os.environ, {
+            "PENTRAI_PROFILE_CREDITS_JSON": '{"quick":1}',
+        }):
+            with self.assertRaises(CreditRejected):
+                reserve_scan_credits(self.session, self.scan)
 
     def test_failure_releases_and_insufficient_balance_rejects(self):
         with self.assertRaises(CreditRejected):

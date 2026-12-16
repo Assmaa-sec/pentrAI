@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from control_plane.assessment_health import AssessmentFailure
-from control_plane.local_hexstrike_worker import _docker_assessment
+from control_plane.local_hexstrike_worker import SOURCE_REVIEW_IMAGE, _docker_assessment
 from pentrai_pipeline.agents.llm import LLMToolTurn
 from tests.test_local_assessment_protocol import prepared
 
@@ -77,7 +77,7 @@ class LocalAssessmentPipeTests(unittest.TestCase):
                         peer, processes = self.launch(PEER, (str(fragment), str(turns)))
                         with patch("control_plane.local_hexstrike_worker.subprocess.Popen", side_effect=peer):
                             result = _docker_assessment(job, archive, model,
-                                image="pentrai/hexstrike-runner:local", docker="docker")
+                                image=SOURCE_REVIEW_IMAGE, docker="docker")
                         self.assertEqual({"source_sha256": job.scope.source_digest,
                                           "turns": turns}, result)
                         self.assertEqual(turns, model.chat_tools.call_count)
@@ -88,7 +88,7 @@ class LocalAssessmentPipeTests(unittest.TestCase):
         with patch("control_plane.local_hexstrike_worker.subprocess.Popen", side_effect=peer):
             with self.assertRaisesRegex(AssessmentFailure, "time limit"):
                 _docker_assessment(prepared(0.2), b"owned", Mock(),
-                    image="pentrai/hexstrike-runner:local", docker="docker")
+                    image=SOURCE_REVIEW_IMAGE, docker="docker")
         self.assertIsNotNone(processes[0].poll())
         self.assertTrue(processes[0].stdin.closed)
         self.assertTrue(processes[0].stdout.closed)
@@ -98,5 +98,5 @@ class LocalAssessmentPipeTests(unittest.TestCase):
         with patch("control_plane.local_hexstrike_worker.subprocess.Popen", side_effect=peer):
             with self.assertRaises(ValueError):
                 _docker_assessment(prepared(), b"owned", Mock(),
-                    image="pentrai/hexstrike-runner:local", docker="docker")
+                    image=SOURCE_REVIEW_IMAGE, docker="docker")
         self.assertIsNotNone(processes[0].poll())

@@ -6,9 +6,9 @@ import zipfile
 from pathlib import Path
 
 
-class StaticScaTests(unittest.TestCase):
+class DependencyAnalysisTests(unittest.TestCase):
     def setUp(self):
-        from static_worker.intake import IntakeLimits, extract_archive, inspect_archive
+        from pentrai_pipeline.source_intake import IntakeLimits, extract_archive, inspect_archive
 
         self.root = Path(".tmp") / f"sca-{uuid.uuid4().hex}"
         self.root.mkdir(parents=True)
@@ -25,7 +25,7 @@ class StaticScaTests(unittest.TestCase):
         self.root.rmdir()
 
     def test_sbom_includes_only_exact_pins_and_records_partial_coverage(self):
-        from static_worker.sbom import build_sbom
+        from pentrai_pipeline.dependencies.sbom import build_sbom
 
         sbom = build_sbom(self.source, self.inventory)
         self.assertEqual("CycloneDX", sbom.document["bomFormat"])
@@ -33,8 +33,8 @@ class StaticScaTests(unittest.TestCase):
         self.assertIn("requests>=2", sbom.unresolved)
 
     def test_osv_result_stays_detected_with_provenance(self):
-        from static_worker.sbom import build_sbom
-        from static_worker.sca import normalize_osv_results
+        from pentrai_pipeline.dependencies.sbom import build_sbom
+        from pentrai_pipeline.dependencies.sca import normalize_osv_results
 
         sbom = build_sbom(self.source, self.inventory)
         scanner_output = {

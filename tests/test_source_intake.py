@@ -7,7 +7,7 @@ import zipfile
 from pathlib import Path
 
 
-class StaticIntakeTests(unittest.TestCase):
+class SourceIntakeTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(".tmp")
         self.root.mkdir(exist_ok=True)
@@ -22,7 +22,7 @@ class StaticIntakeTests(unittest.TestCase):
                 archive.writestr(name, data)
 
     def test_normal_archive_inventory_has_digest(self):
-        from static_worker.intake import IntakeLimits, inspect_archive
+        from pentrai_pipeline.source_intake import IntakeLimits, inspect_archive
 
         self._write([("app.py", b"print('hi')"), ("requirements.txt", b"flask==3.0.0\n")])
         inventory = inspect_archive(self.archive, IntakeLimits())
@@ -30,7 +30,7 @@ class StaticIntakeTests(unittest.TestCase):
         self.assertEqual(64, len(inventory.manifest_sha256))
 
     def test_rejects_traversal_and_absolute_paths(self):
-        from static_worker.intake import IntakeLimits, IntakeRejected, inspect_archive
+        from pentrai_pipeline.source_intake import IntakeLimits, IntakeRejected, inspect_archive
 
         for name in ("../secret", "/etc/passwd", "C:/Windows/file", "a\\..\\escape", "a/./b", "a//b"):
             with self.subTest(name=name):
@@ -38,8 +38,21 @@ class StaticIntakeTests(unittest.TestCase):
                 with self.assertRaisesRegex(IntakeRejected, "path"):
                     inspect_archive(self.archive, IntakeLimits())
 
+    def test_rejects_paths_the_source_review_cannot_inventory(self):
+        from pentrai_pipeline.source_intake import IntakeLimits, IntakeRejected, inspect_archive
+
+        for name in ("src/with\tcontrol.txt", "src/with\x7fcontrol.txt", "x" * 2049):
+            with self.subTest(name=name):
+                self._write([(name, b"owned fixture")])
+                with self.assertRaisesRegex(IntakeRejected, "path"):
+                    inspect_archive(self.archive, IntakeLimits())
+
+        self._write([("bundle/Guinea_Pig/solutions.md", b"synthetic marker")])
+        with self.assertRaisesRegex(IntakeRejected, "evaluator answer keys"):
+            inspect_archive(self.archive, IntakeLimits())
+
     def test_rejects_symlink_and_duplicate_normalized_name(self):
-        from static_worker.intake import IntakeLimits, IntakeRejected, inspect_archive
+        from pentrai_pipeline.source_intake import IntakeLimits, IntakeRejected, inspect_archive
 
         symlink = zipfile.ZipInfo("link")
         symlink.create_system = 3
@@ -53,7 +66,7 @@ class StaticIntakeTests(unittest.TestCase):
             inspect_archive(self.archive, IntakeLimits())
 
     def test_rejects_expanded_size_and_ratio(self):
-        from static_worker.intake import IntakeLimits, IntakeRejected, inspect_archive
+        from pentrai_pipeline.source_intake import IntakeLimits, IntakeRejected, inspect_archive
 
         self._write([("big.txt", b"a" * 4096)])
         with self.assertRaisesRegex(IntakeRejected, "expanded size"):
@@ -62,7 +75,7 @@ class StaticIntakeTests(unittest.TestCase):
             inspect_archive(self.archive, IntakeLimits(max_compression_ratio=2))
 
     def test_extracts_only_after_validating_every_member(self):
-        from static_worker.intake import IntakeLimits, IntakeRejected, extract_archive
+        from pentrai_pipeline.source_intake import IntakeLimits, IntakeRejected, extract_archive
 
         workspace = self.root / f"workspace-{uuid.uuid4().hex}"
         workspace.mkdir()

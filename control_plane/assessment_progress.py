@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 
 from .assessment_health import FAILURES, HEALTH_RECOVERED, HEALTH_WARNINGS
 from .local_hexstrike_readiness import local_worker_available
-from .models import AuditEvent, RunnerLease, Scan, ScanEvent, ScanReport, ScanState
+from .models import ACTIVE_EXECUTION_BACKENDS, AuditEvent, RunnerLease, Scan, ScanEvent, ScanReport, ScanState
 
 
 PUBLIC_FAILURES = {
@@ -94,6 +94,9 @@ def progress_snapshot(session: Session, scan: Scan, *, now: datetime | None = No
         health, message = "cancelled", "This assessment was cancelled. It will not continue."
         if lease:
             message += " Final checks are still pending."
+    elif scan.execution_backend not in ACTIVE_EXECUTION_BACKENDS:
+        health = "failed" if scan.state == ScanState.FAILED else "interrupted"
+        message = "This assessment can no longer continue. Start a new assessment."
     elif scan.state == ScanState.FAILED:
         health = "failed"
         audit = session.scalar(select(AuditEvent).where(
@@ -101,7 +104,7 @@ def progress_snapshot(session: Session, scan: Scan, *, now: datetime | None = No
             AuditEvent.action.in_(("scan.execution_failed", "scan.start_failed")),
         ).order_by(AuditEvent.created_at.desc()).limit(1))
         message = PUBLIC_FAILURES.get(audit.payload.get("reason") if audit else None, SERVICE_FAILURE)
-    elif scan.execution_backend != "local_static" and scan.state == ScanState.CLEANUP and lease and lease.cleanup_error:
+    elif scan.state == ScanState.CLEANUP and lease and lease.cleanup_error:
         health, message = "delayed", PUBLIC_HEALTH[0]
     elif lease and _utc(lease.expires_at) <= now:
         health, message = "interrupted", PUBLIC_HEALTH[0]
@@ -109,7 +112,7 @@ def progress_snapshot(session: Session, scan: Scan, *, now: datetime | None = No
         health, message = "interrupted", PUBLIC_HEALTH[1]
     elif scan.execution_backend == "hexstrike_local" and not local_worker_available(session, now=now):
         health, message = "interrupted", PUBLIC_HEALTH[3]
-    elif scan.execution_backend != "local_static" and scan.state in {ScanState.QUEUED, ScanState.CLEANUP} and lease is None:
+    elif scan.state in {ScanState.QUEUED, ScanState.CLEANUP} and lease is None:
         health, message = "interrupted", PUBLIC_HEALTH[2]
     elif stage == "queued":
         health, message = "waiting", "Your assessment is waiting to start. You can leave this page and return to it later."

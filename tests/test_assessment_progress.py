@@ -23,8 +23,7 @@ class AssessmentProgressTests(unittest.TestCase):
     def test_progress_comes_from_actual_phase_and_has_timestamps(self):
         with Session(self.engine) as session:
             scan = session.get(Scan, self.fixture.scan_id)
-            scan.state = ScanState.QUEUED
-            scan.execution_backend = "local_static"
+            scan.state = ScanState.STATIC
             append_visible_event(session, scan.id, scan.organization_id, "analysis", "Analyzing the uploaded source")
             session.commit()
         response = self.fixture.client.get(self.path)

@@ -218,10 +218,18 @@ class RunnerLeaseTests(unittest.TestCase):
         source_only = runner_objects(lease, env, replace(scope, target_url=None), self.claims,
                                      source_pvc="staged-source", identity_secret="runner-identity",
                                      now=self.now)
+        source_job = next(item for item in source_only if item["kind"] == "Job")
+        source_pod = source_job["spec"]["template"]["spec"]
+        source_server, source_agent = source_pod["containers"]
+        self.assertEqual("hexstrike", source_server["name"])
+        self.assertEqual(["python", "/opt/pentrai/pentrai_server.py"], source_server["command"])
+        self.assertEqual("agent", source_agent["name"])
+        self.assertIn("cp /opt/pentrai/pentrai_mcp.py", source_agent["command"][-1])
+        self.assertIn("server-scratch", {volume["name"] for volume in source_pod["volumes"]})
         source_policy = next(item for item in source_only if item["kind"] == "NetworkPolicy"
                              and item["metadata"]["name"] == "runner-egress")
-        self.assertNotIn("8.8.8.8/32", {rule["to"][0]["ipBlock"]["cidr"]
-                                         for rule in source_policy["spec"]["egress"]})
+        self.assertEqual({"10.4.0.2/32", "10.4.0.3/32"}, {rule["to"][0]["ipBlock"]["cidr"]
+                                                         for rule in source_policy["spec"]["egress"]})
         with self.assertRaisesRegex(ValueError, "public"):
             runner_objects(lease, env, scope, web_claims, source_pvc="staged-source",
                            identity_secret="runner-identity",
@@ -291,7 +299,7 @@ class RunnerLeaseTests(unittest.TestCase):
         from execution_manager.leases import create_lease, reap_expired_leases
 
         lease = create_lease(self.session, self.claims, timedelta(minutes=5), now=self.now)
-        event = {"tool": "list_files", "arguments_sha256": "c" * 64,
+        event = {"tool": "read_source_file", "arguments_sha256": "c" * 64,
                  "output_sha256": "d" * 64, "output_chars": 42, "is_error": False}
         payload = {"scan_id": self.scan.id, "organization_id": self.scan.organization_id,
                    "lease_id": lease.id, "scope_digest": self.scan.scope_digest,
@@ -315,7 +323,7 @@ class RunnerLeaseTests(unittest.TestCase):
         self.session.commit()
         self.assertEqual(ScanState.CLEANUP, self.scan.state)
         finding = self.session.scalar(select(ScanFinding).where(ScanFinding.scan_id == self.scan.id))
-        self.assertEqual("hexstrike", finding.source)
+        self.assertEqual("source_review", finding.source)
         self.assertEqual("The model explains the observed issue.", finding.explanation)
         self.assertEqual(report.id, accept_runner_result(
             self.session, payload, self.token, self.signing_key, now=self.now).id)
@@ -323,6 +331,51 @@ class RunnerLeaseTests(unittest.TestCase):
                                                 now=self.now + timedelta(seconds=1)))
         self.session.commit()
         self.assertEqual(ScanState.COMPLETED, self.scan.state)
+
+    def test_agent_report_is_persisted_with_independent_validation_evidence(self):
+        from control_plane.models import ScanFinding
+        from control_plane.runner_results import RunnerResultRejected, accept_runner_result
+        from execution_manager.leases import create_lease
+
+        lease = create_lease(self.session, self.claims, timedelta(minutes=5), now=self.now)
+        events = [
+            {"tool": "execute_command", "arguments_sha256": "c" * 64,
+             "output_sha256": "d" * 64, "output_chars": 42, "is_error": False},
+            {"tool": "checkov_iac_scan", "arguments_sha256": "e" * 64,
+             "output_sha256": "f" * 64, "output_chars": 42, "is_error": False},
+        ]
+        finding = {
+            "title": "Agent validated issue", "severity": "high",
+            "explanation": "Two independent HexStrike observations support this finding.",
+            "reproduction": "Repeat the recorded checkov_iac_scan against the submitted snapshot.",
+            "state": "validated", "evidence_sha256": ["d" * 64],
+            "validation_evidence_sha256": ["f" * 64],
+        }
+        markdown = "# Exact agent Markdown\n\n## Findings\n\nAgent validated issue.\n"
+        payload = {
+            "scan_id": self.scan.id, "organization_id": self.scan.organization_id,
+            "lease_id": lease.id, "scope_digest": self.scan.scope_digest,
+            "usage": {"prompt_tokens": 20, "completion_tokens": 8}, "events": events,
+            "report_markdown": markdown, "findings": [finding],
+            "coverage": {"complete": True, "partitions": ["app.py"]},
+        }
+        with self.assertRaisesRegex(RunnerResultRejected, "current-run evidence"):
+            accept_runner_result(
+                self.session,
+                {**payload, "findings": [{**finding, "validation_evidence_sha256": ["d" * 64]}]},
+                self.token, self.signing_key, now=self.now,
+            )
+        report = accept_runner_result(self.session, payload, self.token, self.signing_key, now=self.now)
+        self.assertEqual(markdown, report.markdown)
+        self.assertEqual({"complete": True, "partitions": ["app.py"]}, report.coverage)
+        persisted = self.session.scalar(select(ScanFinding).where(ScanFinding.scan_id == self.scan.id))
+        self.assertEqual("detected", persisted.state)
+        self.assertEqual(["d" * 64, "f" * 64], persisted.evidence_sha256)
+        self.assertIn("Reproduction:", persisted.explanation)
+        from control_plane.models import IssueObservation
+        observation = self.session.scalar(select(IssueObservation).where(
+            IssueObservation.scan_finding_id == persisted.id))
+        self.assertIsNotNone(observation)
 
 
 if __name__ == "__main__":
