@@ -19,6 +19,8 @@ jobs:
     timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
       - uses: actions/setup-python@v5
         with:
           python-version: '3.14'
@@ -29,7 +31,12 @@ jobs:
       - name: Compile Python packages and tests
         run: python -m compileall -q control_plane execution_manager pentrai_pipeline runner scripts tests
       - name: Check commit whitespace
-        run: git diff-tree --check --root -r HEAD
+        run: |
+          if git rev-parse --verify --quiet HEAD^ >/dev/null; then
+            git diff-tree --check HEAD^ HEAD
+          else
+            echo "Parent commit unavailable; skipping commit whitespace check."
+          fi
       - name: Run fast backend unit tier
         run: python scripts/ci_tests.py fast
 
