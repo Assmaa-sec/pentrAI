@@ -1,0 +1,88 @@
+name: CI Fast
+
+on:
+  push:
+    branches: ['**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-fast-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend-fast:
+    name: Fast backend unit tier
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install test and runner dependencies
+        run: python -m pip install -e ".[test,runner]"
+      - name: Compile Python packages and tests
+        run: python -m compileall -q control_plane execution_manager pentrai_pipeline runner scripts tests
+      - name: Check commit whitespace
+        run: git diff-tree --check --root -r HEAD
+      - name: Run fast backend unit tier
+        run: python scripts/ci_tests.py fast
+
+  frontend-fast:
+    name: Fast frontend tests and build
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install frontend dependencies
+        run: npm ci --prefix web
+      - name: Run frontend unit tests
+        run: npm --prefix web test
+      - name: Type-check and build frontend
+        run: npm --prefix web run build
+
+  open-pr:
+    name: Open pull request for merge mode
+    needs: [backend-fast, frontend-fast]
+    if: github.event_name == 'push' && github.ref_name != github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Create or reuse pull request
+        env:
+          GH_TOKEN: ${{ secrets.CI_PR_TOKEN || github.token }}
+          REPOSITORY: ${{ github.repository }}
+          BASE: ${{ github.event.repository.default_branch }}
+          HEAD: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          existing=$(gh pr list --repo "$REPOSITORY" --head "$HEAD" --base "$BASE" --state open --json number --jq '.[0].number // empty')
+          if [ -n "$existing" ]; then
+            echo "Pull request #$existing already exists for $HEAD -> $BASE."
+            exit 0
+          fi
+          title=$(gh api "repos/$REPOSITORY/commits/$SHA" --jq '.commit.message | split("\n")[0]')
+          if [ -z "$title" ] || [ "$title" = "null" ]; then title="CI: $HEAD"; fi
+          body=$(printf '%s\n\n%s\n\n- Branch: `%s`\n- Tested commit: `%s`\n\nFast checks passed: Python compilation, fast backend unit tier, frontend unit tests, type-check, and production build.\n\n%s' \
+            "Automated pull request opened by the **CI Fast** workflow." \
+            "<!-- pentrai-ci-autopr -->" \
+            "$HEAD" "$SHA" \
+            "The **CI Merge** workflow now runs the extended backend suite, fresh-database migration check, frontend build, and browser E2E tests, and squash-merges into $BASE when everything is green.")
+          if ! gh pr create --repo "$REPOSITORY" --base "$BASE" --head "$HEAD" --title "$title" --body "$body"; then
+            echo "::error::Could not create the pull request. Add a repository secret CI_PR_TOKEN with Contents and Pull requests write access, or enable 'Allow GitHub Actions to create and approve pull requests' in Settings > Actions > General."
+            exit 1
+          fi

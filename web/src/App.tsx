@@ -105,6 +105,8 @@ export default function App() {
   const [authorizationUrl, setAuthorizationUrl] = useState(false)
   const [authorizationDays, setAuthorizationDays] = useState(30)
   const [authorizationTermsAccepted, setAuthorizationTermsAccepted] = useState(false)
+  const minimumAuthorizationScopeLength = 20
+  const authorizationScopeTooShort = authorizationScope.trim().length < minimumAuthorizationScopeLength
   const [webProof, setWebProof] = useState<{ id: string; token: string; record_type: 'TXT'; dns_name: string; dns_value: string; targetUrl: string; projectId: string; organizationId: string; verified: boolean } | null>(null)
   const [assessmentProfile, setAssessmentProfile] = useState<AssessmentProfile>('standard')
   const [scopeNote, setScopeNote] = useState('')
@@ -683,9 +685,16 @@ export default function App() {
           {assessmentAuthorization.active && <div className="authorization-active"><span className="status-pill status-completed"><i />Active authorization</span><strong>Approved through {new Date(assessmentAuthorization.expires_at || '').toLocaleDateString()}</strong><p>{assessmentAuthorization.scope_statement}</p></div>}
           {creditBalance && <div className="credit-summary" aria-label="Assessment credits"><div><span>AVAILABLE CREDITS</span><strong>{creditBalance.available.toLocaleString()}</strong></div><div><span>RESERVED</span><strong>{creditBalance.reserved.toLocaleString()}</strong></div><div><span>USED</span><strong>{creditBalance.spent.toLocaleString()}</strong></div></div>}
           <form className="authorization-form" onSubmit={saveAssessmentAuthorization}>
-            <div className="authorization-fields"><label>Authorized scope<textarea value={authorizationScope} minLength={20} maxLength={2000} required onChange={e => setAuthorizationScope(e.target.value)} placeholder="Describe the applications and websites your organization may assess" /></label><p>Include the applications, domains, and limits covered by your permission.</p></div>
+            <div className="authorization-fields">
+              <label>Authorized scope<textarea value={authorizationScope} minLength={minimumAuthorizationScopeLength} maxLength={2000} required onChange={e => setAuthorizationScope(e.target.value)} placeholder="Describe the applications and websites your organization may assess" aria-describedby="authorization-scope-help" aria-invalid={authorizationScope.length > 0 && authorizationScopeTooShort} /></label>
+              <p id="authorization-scope-help" aria-live="polite">
+                {authorizationScope.length > 0 && authorizationScopeTooShort
+                  ? `Enter at least ${minimumAuthorizationScopeLength} characters after trimming spaces at the start and end.`
+                  : `Use at least ${minimumAuthorizationScopeLength} characters to describe the applications, domains, and limits covered by your permission.`}
+              </p>
+            </div>
             <div className="authorization-options"><div><p className="eyebrow">PERMITTED ASSESSMENTS</p><label className="attestation"><input type="checkbox" checked={authorizationSource} onChange={e => setAuthorizationSource(e.target.checked)} /><span>Source code</span></label><label className="attestation"><input type="checkbox" checked={authorizationUrl} onChange={e => setAuthorizationUrl(e.target.checked)} /><span>Verified websites</span></label></div><label>Approval duration <span className="field-hint">days, up to 365</span><input type="number" min={1} max={365} value={authorizationDays} onChange={e => setAuthorizationDays(Number(e.target.value))} /></label></div>
-            <div className="authorization-footer"><label className="attestation"><input type="checkbox" checked={authorizationTermsAccepted} onChange={e => setAuthorizationTermsAccepted(e.target.checked)} required /><span>I can bind this organization, and it owns or has written permission to assess the targets within this scope. Website control must be verified; disruptive tests require separate approval.</span></label><button className="primary-button" type="submit" disabled={busy || !authorizationTermsAccepted || authorizationScope.trim().length < 20 || (!authorizationSource && !authorizationUrl)}>Save authorization</button></div>
+            <div className="authorization-footer"><label className="attestation"><input type="checkbox" checked={authorizationTermsAccepted} onChange={e => setAuthorizationTermsAccepted(e.target.checked)} required /><span>I can bind this organization, and it owns or has written permission to assess the targets within this scope. Website control must be verified; disruptive tests require separate approval.</span></label><button className="primary-button" type="submit" disabled={busy || !authorizationTermsAccepted || authorizationScopeTooShort || (!authorizationSource && !authorizationUrl)}>Save authorization</button></div>
           </form>
           {assessmentAuthorization.active && <button className="text-button danger" type="button" disabled={busy} onClick={() => void revokeAssessmentAuthorization()}>Revoke authorization and cancel pending assessments</button>}
         </section>}

@@ -9,6 +9,17 @@ Add one dated entry per substantive change set. Group additions, deletions, and 
 - Labelled partial reports in the dashboard and updated assessment terminology and reservation documentation.
 - Verified 176 offline Python tests and 70 subtests, 15 frontend tests, the production web build, a fresh SQLite migration and Alembic schema check, and `git diff --check`. The Python runs supplied the installed `dnspython` 2.9.2 to the project environment because the pinned 2.8.0 was unavailable there. The local `pip check` flagged dependency conflicts involving `mitmproxy` and `pyOpenSSL`. Browser, Docker integration, live provider, and the full Python suite were outside this verification.
 
+## 2026-12-16 · Authorization form feedback
+
+- Showed the authorization scope's 20-character minimum next to the field and explained how to correct a short entry. Verified the trimmed minimum and Save button in Edge without submitting the form. The frontend production build passed.
+
+## 2026-12-16 · CI/CD pipeline
+
+- Added three GitHub Actions workflows in `.github/workflows/`: Fast on every branch push (Python compilation, fast unit tier, frontend tests/type-check/build, automatic PR to the default branch), Merge on pull requests (full backend suite, fresh SQLite migrations, frontend build, Playwright browser E2E, verified-SHA squash auto-merge), and Nightly (full suite, browser E2E, source-review and full HexStrike runner image builds, sandbox fixtures, opt-in Docker integration tests).
+- Added `scripts/ci_tests.py` for the fast (147 tests / 34 modules) and full (238 tests) backend tiers, `scripts/ci_e2e_stack.py` for a disposable local control plane, and a Playwright browser suite covering auto-connect, projects, authorization, source assessment submission/cancellation, findings inbox, support tickets, and the developer console sign-in page. The workflows target `github.event.repository.default_branch`; the current remote default is `master`. `CI_PR_TOKEN` is optional for PR creation; without it Merge mode runs through a `workflow_run` fallback.
+- Documented setup, branch protection, security boundaries, and local commands in [CI/CD pipeline](docs/CI_CD.md). Preserved the maintainer's concurrent authorization-form feedback change in `web/src/App.tsx` and its ledger entry.
+- Verified: fast tier passed (147 tests), full backend suite passed (238 tests, 5 environment-dependent skips), frontend unit tests (15) and production build passed, Playwright E2E passed (6 tests) on isolated local ports, fresh SQLite `alembic upgrade head` and `alembic check` passed, Python compileall passed, and `actionlint` passed for all three workflows. Not verified: GitHub-hosted workflow execution (no remote run or PR created), Docker image builds/sandbox fixture job on GitHub, and required branch-protection settings.
+
 ## 2026-12-10 · Developer console
 
 - Added the `/admin` console with readiness, support ticket triage and replies, billing credits, model pricing, and operator audit. Customer workspaces now have a Support view.

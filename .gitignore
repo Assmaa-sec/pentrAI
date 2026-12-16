@@ -29,3 +29,7 @@ web/dist/
 
 # guinea-pig runtime db (regenerated on boot)
 *.db
+
+# Playwright browser reports and traces
+web/playwright-report/
+web/test-results/

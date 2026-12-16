@@ -1,0 +1,232 @@
+name: CI Merge
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_run:
+    workflows: ["CI Fast"]
+    types: [completed]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-merge-${{ github.event.pull_request.head.ref || github.event.workflow_run.head_branch || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  prepare:
+    name: Resolve pull request
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      run: ${{ steps.resolve.outputs.run }}
+      pr_number: ${{ steps.resolve.outputs.pr_number }}
+      head_sha: ${{ steps.resolve.outputs.head_sha }}
+      branch: ${{ steps.resolve.outputs.branch }}
+    steps:
+      - name: Resolve trusted PR context
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          CUSTOM_TOKEN_PRESENT: ${{ secrets.CI_PR_TOKEN != '' }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_BASE: ${{ github.event.pull_request.base.ref }}
+          PR_DRAFT: ${{ github.event.pull_request.draft }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          WR_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          WR_EVENT: ${{ github.event.workflow_run.event }}
+          WR_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          WR_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          emit() { echo "$1=$2" >> "$GITHUB_OUTPUT"; }
+          emit run false
+          emit pr_number ""
+          emit head_sha ""
+          emit branch ""
+
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            if [ "$PR_BASE" != "$DEFAULT_BRANCH" ] || [ "$PR_DRAFT" = "true" ] || [ "$PR_HEAD_REPO" != "$REPOSITORY" ]; then
+              echo "Skipping: not a ready same-repository pull request targeting $DEFAULT_BRANCH."
+              exit 0
+            fi
+            emit run true
+            emit pr_number "$PR_NUMBER"
+            emit head_sha "$PR_HEAD_SHA"
+            emit branch "$PR_HEAD_REF"
+            exit 0
+          fi
+
+          if [ "$EVENT_NAME" = "workflow_run" ]; then
+            if [ "$WR_CONCLUSION" != "success" ] || [ "$WR_EVENT" != "push" ] || [ "$WR_HEAD_BRANCH" = "$DEFAULT_BRANCH" ]; then
+              echo "Skipping: no successful feature-branch fast run."
+              exit 0
+            fi
+            if [ "$CUSTOM_TOKEN_PRESENT" = "true" ]; then
+              echo "Skipping: CI_PR_TOKEN pull requests trigger the pull_request event directly."
+              exit 0
+            fi
+            pr_json=$(gh pr list --repo "$REPOSITORY" --head "$WR_HEAD_BRANCH" --base "$DEFAULT_BRANCH" --state open --json number,isDraft,headRefOid,body --jq '.[0] // empty')
+            if [ -z "$pr_json" ]; then
+              echo "Skipping: no open pull request for $WR_HEAD_BRANCH."
+              exit 0
+            fi
+            body=$(echo "$pr_json" | jq -r '.body // ""')
+            if [[ "$body" != *"<!-- pentrai-ci-autopr -->"* ]]; then
+              echo "Skipping: pull request was not opened by the Fast workflow."
+              exit 0
+            fi
+            draft=$(echo "$pr_json" | jq -r '.isDraft')
+            head=$(echo "$pr_json" | jq -r '.headRefOid')
+            number=$(echo "$pr_json" | jq -r '.number')
+            if [ "$draft" = "true" ] || [ "$head" != "$WR_HEAD_SHA" ]; then
+              echo "Skipping: draft pull request or a newer head commit exists."
+              exit 0
+            fi
+            emit run true
+            emit pr_number "$number"
+            emit head_sha "$head"
+            emit branch "$WR_HEAD_BRANCH"
+            exit 0
+          fi
+
+          echo "Skipping: unsupported event $EVENT_NAME."
+
+  backend_extended:
+    name: Extended backend tests and migrations
+    needs: prepare
+    if: needs.prepare.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.head_sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install test and runner dependencies
+        run: python -m pip install -e ".[test,runner]"
+      - name: Compile Python packages and tests
+        run: python -m compileall -q control_plane execution_manager pentrai_pipeline runner scripts tests
+      - name: Run full backend suite
+        run: python scripts/ci_tests.py full
+      - name: Verify fresh SQLite migrations
+        env:
+          PENTRAI_DATABASE_URL: sqlite+pysqlite:///.tmp/ci-merge.db
+        run: |
+          rm -rf .tmp/ci-merge.db
+          python -m alembic upgrade head
+          python -m alembic check
+
+  frontend_extended:
+    name: Frontend tests and production build
+    needs: prepare
+    if: needs.prepare.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.head_sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install frontend dependencies
+        run: npm ci --prefix web
+      - name: Run frontend unit tests
+        run: npm --prefix web test
+      - name: Type-check and build frontend
+        run: npm --prefix web run build
+
+  browser_e2e:
+    name: Browser E2E
+    needs: prepare
+    if: needs.prepare.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.head_sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install backend test dependencies
+        run: python -m pip install -e ".[test,runner]"
+      - name: Install frontend dependencies
+        run: npm ci --prefix web
+      - name: Install Chromium for Playwright
+        working-directory: web
+        run: npx playwright install --with-deps chromium
+      - name: Run browser E2E
+        working-directory: web
+        run: npm run test:e2e
+      - name: Upload Playwright report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: merge-playwright-report
+          path: web/playwright-report
+          retention-days: 7
+          if-no-files-found: ignore
+
+  auto_merge:
+    name: Auto-merge green pull request
+    needs: [prepare, backend_extended, frontend_extended, browser_e2e]
+    if: needs.prepare.outputs.run == 'true' && needs.backend_extended.result == 'success' && needs.frontend_extended.result == 'success' && needs.browser_e2e.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Verify tested commit and merge
+        env:
+          GH_TOKEN: ${{ secrets.CI_PR_TOKEN || github.token }}
+          REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ needs.prepare.outputs.pr_number }}
+          EXPECTED_SHA: ${{ needs.prepare.outputs.head_sha }}
+          BASE: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          pr=$(gh pr view "$PR_NUMBER" --repo "$REPOSITORY" --json state,isDraft,headRefOid,baseRefName,mergeable)
+          state=$(echo "$pr" | jq -r '.state')
+          draft=$(echo "$pr" | jq -r '.isDraft')
+          head=$(echo "$pr" | jq -r '.headRefOid')
+          base=$(echo "$pr" | jq -r '.baseRefName')
+          mergeable=$(echo "$pr" | jq -r '.mergeable')
+          echo "PR #$PR_NUMBER state=$state draft=$draft head=$head base=$base mergeable=$mergeable"
+          if [ "$state" != "OPEN" ] || [ "$draft" = "true" ] || [ "$base" != "$BASE" ]; then
+            echo "::error::Pull request is no longer an open non-draft PR targeting $BASE."
+            exit 1
+          fi
+          if [ "$head" != "$EXPECTED_SHA" ]; then
+            echo "New commits were pushed after these tests started; skipping merge so the new head can be tested."
+            exit 0
+          fi
+          if [ "$mergeable" = "CONFLICTING" ]; then
+            echo "::error::Pull request has merge conflicts with $BASE."
+            exit 1
+          fi
+          gh pr merge "$PR_NUMBER" --repo "$REPOSITORY" --squash --delete-branch

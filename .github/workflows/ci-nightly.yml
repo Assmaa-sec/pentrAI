@@ -1,0 +1,131 @@
+name: CI Nightly
+
+on:
+  schedule:
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-nightly
+  cancel-in-progress: false
+
+jobs:
+  backend-full:
+    name: Full backend suite and migrations
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install test and runner dependencies
+        run: python -m pip install -e ".[test,runner]"
+      - name: Compile Python packages and tests
+        run: python -m compileall -q control_plane execution_manager pentrai_pipeline runner scripts tests
+      - name: Run full backend suite
+        run: python scripts/ci_tests.py full
+      - name: Verify fresh SQLite migrations
+        env:
+          PENTRAI_DATABASE_URL: sqlite+pysqlite:///.tmp/ci-nightly.db
+        run: |
+          rm -rf .tmp/ci-nightly.db
+          python -m alembic upgrade head
+          python -m alembic check
+
+  web-full:
+    name: Frontend tests and production build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install frontend dependencies
+        run: npm ci --prefix web
+      - name: Run frontend unit tests
+        run: npm --prefix web test
+      - name: Type-check and build frontend
+        run: npm --prefix web run build
+
+  browser-e2e:
+    name: Browser E2E
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install backend test dependencies
+        run: python -m pip install -e ".[test,runner]"
+      - name: Install frontend dependencies
+        run: npm ci --prefix web
+      - name: Install Chromium for Playwright
+        working-directory: web
+        run: npx playwright install --with-deps chromium
+      - name: Run browser E2E
+        working-directory: web
+        run: npm run test:e2e
+      - name: Upload Playwright report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-playwright-report
+          path: web/playwright-report
+          retention-days: 7
+          if-no-files-found: ignore
+
+  docker-source-review:
+    name: Source-review runner image smoke test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build source-review runner image
+        run: docker build -f runner/Dockerfile.source-review -t pentrai/source-review-runner:nightly .
+      - name: Run restricted source-review container smoke check
+        run: |
+          docker run --rm \
+            --read-only --cap-drop ALL --security-opt no-new-privileges \
+            --user 10001:10001 --pids-limit 128 --memory 1g --cpus 1 \
+            --tmpfs /job/tmp:rw,exec,nosuid,nodev,mode=1777 \
+            pentrai/source-review-runner:nightly \
+            python -c "import os; from pentrai_pipeline.source_review_mcp import SOURCE_REVIEW_TOOL_NAMES; from pentrai_pipeline.source_intake import extract_archive; assert os.getuid() == 10001; assert SOURCE_REVIEW_TOOL_NAMES == ('list_source_files', 'read_source_file', 'search_source_text'); assert not any(k.endswith('_API_KEY') for k in os.environ); print('source-review container smoke passed')"
+
+  docker-harness:
+    name: Full HexStrike runner image and sandbox fixtures
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install test and runner dependencies
+        run: python -m pip install -e ".[test,runner]"
+      - name: Build full HexStrike runner image
+        run: docker build -f runner/Dockerfile -t pentrai/hexstrike-runner:local .
+      - name: Run offline fixture suite inside restricted container
+        run: python scripts/verify_source_review_sandbox.py --image pentrai/hexstrike-runner:local
+      - name: Run opt-in Docker integration tests
+        env:
+          PENTRAI_DOCKER_INTEGRATION: 'true'
+        run: python -m unittest tests.test_local_hexstrike_docker -v

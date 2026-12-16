@@ -6,6 +6,10 @@ Read `CODEX.md` in full before working in this repository and follow its mandato
 
 Use the installed `grilling` skill before starting any development task in this repository. Read its `SKILL.md`, resolve factual questions from the repository, and use the skill to confirm the goal, behavioral decisions, and acceptance criteria with the maintainer before implementing. Also follow the separate Grill Me scope-confirmation requirement in `CODEX.md` when it applies.
 
+## Local manual E2E startup
+
+Before reporting the workspace ready for full manual E2E testing, verify worker readiness and check both source and website assessment availability through `/v1/capabilities`. If either is unavailable, report which tests are blocked. Treat organization authorization as a separate check.
+
 ## Repository records
 
 Update [ledger.md](ledger.md) after substantive repository changes. Group additions, removals, and implementation updates by outcome. Update [architecture.MD](architecture.MD) when the actual execution paths or their status change. Record changes to the intended architecture and behavior in [ideal.md](ideal.md) after the maintainer confirms them.
